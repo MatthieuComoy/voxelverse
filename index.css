@@ -1,0 +1,250 @@
+:root {
+  --font-display: 'Fraunces', Georgia, serif;
+  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  /* Cozy Animal Crossing-inspired warm storybook paper palette */
+  --ac-cream: #faf6ec;
+  --ac-cream-soft: #f2ead8;
+  --ac-ink: #3b2f23;
+  --ac-ink-muted: #766654;
+  --ac-border: #e4dac5;
+  --ac-leaf: #4e9f6e;
+  --ac-leaf-dark: #3b8257;
+  --ac-honey: #e39638;
+  --ac-sky: #4a97b8;
+  --ac-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ac-ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: #6bb9f0;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tactile Animal Crossing-inspired spring animations (compositor-only) */
+@keyframes acPopIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes acPopUp {
+  0% {
+    opacity: 0;
+    transform: translateY(12px) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes acIconWiggle {
+  0%,
+  100% {
+    transform: rotate(0deg) scale(1);
+  }
+  30% {
+    transform: rotate(-10deg) scale(1.08);
+  }
+  65% {
+    transform: rotate(8deg) scale(1.05);
+  }
+}
+
+@keyframes acFloatGentle {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-2.5px);
+  }
+}
+
+.ac-pop-in {
+  animation: acPopIn 220ms var(--ac-spring) both;
+}
+
+.ac-pop-up {
+  animation: acPopUp 240ms var(--ac-spring) both;
+}
+
+.ac-float-gentle {
+  animation: acFloatGentle 2.8s ease-in-out infinite;
+}
+
+/* Soft circular floating corner icon buttons */
+.ac-icon-btn {
+  background-color: rgba(250, 246, 236, 0.96);
+  color: var(--ac-ink);
+  border: 2px solid rgba(255, 255, 255, 0.92);
+  box-shadow:
+    0 8px 22px rgba(45, 34, 22, 0.16),
+    0 2px 6px rgba(45, 34, 22, 0.08);
+  transition:
+    transform 190ms var(--ac-spring),
+    background-color 160ms ease,
+    color 160ms ease,
+    border-color 160ms ease;
+}
+
+.ac-icon-btn:hover {
+  transform: translateY(-2px) scale(1.06);
+  background-color: #fffdf7;
+}
+
+.ac-icon-btn:active {
+  transform: scale(0.93);
+}
+
+.ac-icon-btn[data-active='true'] {
+  background-color: var(--ac-leaf);
+  color: #fffdf7;
+  border-color: rgba(255, 255, 255, 0.95);
+}
+
+.ac-icon-btn:hover .ac-wiggle-hover {
+  animation: acIconWiggle 420ms var(--ac-ease);
+}
+
+.ac-icon-btn .ac-gear-icon {
+  transition: transform 320ms var(--ac-spring);
+}
+
+.ac-icon-btn:hover .ac-gear-icon {
+  transform: rotate(45deg);
+}
+
+.ac-icon-btn[data-active='true'] .ac-gear-icon {
+  transform: rotate(90deg);
+}
+
+/* Cozy storybook paper surface */
+.ac-paper {
+  background-color: rgba(250, 246, 236, 0.97);
+  color: var(--ac-ink);
+  border: 1.5px solid var(--ac-border);
+  box-shadow:
+    0 14px 36px rgba(45, 34, 22, 0.18),
+    0 3px 10px rgba(45, 34, 22, 0.08);
+}
+
+/* Tactile cozy button press inside panels */
+.ac-pressable {
+  transition:
+    transform 160ms var(--ac-spring),
+    background-color 150ms ease,
+    color 150ms ease;
+}
+
+.ac-pressable:hover {
+  transform: translateY(-1px);
+}
+
+.ac-pressable:active {
+  transform: scale(0.96);
+}
+
+.ac-pressable:hover .ac-wiggle-hover {
+  animation: acIconWiggle 400ms var(--ac-ease);
+}
+
+/* Warm meadow-leaf range slider for time-of-day & audio */
+input[type='range'].voxel-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: #e2d8c2;
+  height: 6px;
+  border-radius: 999px;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type='range'].voxel-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--ac-leaf);
+  border: 2.5px solid #fffdf7;
+  box-shadow: 0 2px 5px rgba(45, 34, 22, 0.22);
+  cursor: pointer;
+  transition: transform 160ms var(--ac-spring);
+}
+
+input[type='range'].voxel-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+}
+
+input[type='range'].voxel-slider::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--ac-leaf);
+  border: 2.5px solid #fffdf7;
+  box-shadow: 0 2px 5px rgba(45, 34, 22, 0.22);
+  cursor: pointer;
+}
+
+/* Soft warm scrollbars inside dialogue & menus */
+.ac-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.ac-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ac-scroll::-webkit-scrollbar-thumb {
+  background: rgba(118, 102, 84, 0.28);
+  border-radius: 999px;
+}
+
+.ac-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(118, 102, 84, 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ac-pop-in,
+  .ac-pop-up,
+  .ac-float-gentle,
+  .ac-icon-btn:hover .ac-wiggle-hover,
+  .ac-pressable:hover .ac-wiggle-hover {
+    animation: none !important;
+  }
+  .ac-icon-btn,
+  .ac-pressable,
+  .ac-icon-btn .ac-gear-icon {
+    transition: none !important;
+  }
+}

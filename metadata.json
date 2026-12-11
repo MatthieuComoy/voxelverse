@@ -1,0 +1,8 @@
+{
+  "name": "VoxelVerse Explorer",
+  "description": "A serene Cube World-inspired voxel wandering simulator with sweeping sunlit vistas, alpine mountains, carved caves, organic villages, and hang-glider flight.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
