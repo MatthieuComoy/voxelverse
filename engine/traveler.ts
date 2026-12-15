@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { SEA_LEVEL } from '../constants';
+import { CharacterAppearance } from './characterCustomization';
 import { buildPlayerRigMeshes, safeDisposeObject3D } from './microVoxelActors';
 
 export interface InputState {
@@ -19,9 +20,10 @@ export interface WorldCollisionQuery {
 }
 
 export interface TravelerAudioHooks {
-  onFootstep?: (isWater: boolean) => void;
+  onFootstep?: (isWater: boolean, isSprinting: boolean) => void;
   onJump?: () => void;
   onLand?: (impactSpeed: number) => void;
+  onWaterSplash?: (intensity: number) => void;
   onClimbHold?: () => void;
   onMantle?: () => void;
   onGliderToggle?: (opened: boolean) => void;
@@ -54,7 +56,13 @@ export class VoxelTraveler {
   public isGliding = false;
   public isClimbing = false;
   public isSailing = false;
+  public isRidingCaravan = false;
+  public isRidingShip = false;
+  public isSitting = false;
   public isInCave = false;
+  public isSpyglassActive = false;
+  public spyglassFov = 18;
+  public speedMultiplier = 1.0;
   public speed = 0;
 
   private readonly bodyTiltGroup = new THREE.Group();
@@ -63,11 +71,14 @@ export class VoxelTraveler {
   private readonly leftArmPivot = new THREE.Group();
   private readonly rightArmPivot = new THREE.Group();
   private readonly headGroup = new THREE.Group();
-  private readonly scarfTail: THREE.Mesh;
+  private torsoMesh: THREE.Mesh | null = null;
+  private scarfTail!: THREE.Mesh;
   private readonly gliderGroup = new THREE.Group();
   private readonly contactShadow: THREE.Mesh;
+  private readonly lanternLight: THREE.PointLight;
 
   private walkCycle = 0;
+  private sitCycle = 0;
   private climbCycle = 0;
   private climbAudioAccum = 0;
   private coyoteTimer = 0;
@@ -85,40 +96,26 @@ export class VoxelTraveler {
   private readonly smoothLookAt = new THREE.Vector3();
   private camInitialized = false;
 
-  constructor(scene: THREE.Scene) {
+  constructor(scene: THREE.Scene, initialAppearance?: CharacterAppearance) {
     this.root.add(this.bodyTiltGroup);
 
-    const rig = buildPlayerRigMeshes();
-
-    // Sculpted 0.0625m micro-voxel legs (grounded cleanly at y = 0, hip pivots at y = 0.625)
     this.leftLegPivot.position.set(-0.16, 0.625, 0);
     this.rightLegPivot.position.set(0.16, 0.625, 0);
-    this.leftLegPivot.add(rig.leftLegMesh);
-    this.rightLegPivot.add(rig.rightLegMesh);
-    this.bodyTiltGroup.add(this.leftLegPivot, this.rightLegPivot);
-
-    // Sculpted 0.0625m torso + belt + buckle + backpack + rolled bedroll + scarf collar
-    this.bodyTiltGroup.add(rig.torsoMesh);
-
-    // Billowing micro-voxel scarf tail
-    this.scarfTail = rig.scarfTailMesh;
-    this.scarfTail.position.set(0.12, 1.28, -0.26);
-    this.bodyTiltGroup.add(this.scarfTail);
-
-    // Sculpted 0.0625m arms with cuffed sleeves, leather bracers & skin hands
     this.leftArmPivot.position.set(-0.4, 1.22, 0);
     this.rightArmPivot.position.set(0.4, 1.22, 0);
-    this.leftArmPivot.add(rig.leftArmMesh);
-    this.rightArmPivot.add(rig.rightArmMesh);
-    this.bodyTiltGroup.add(this.leftArmPivot, this.rightArmPivot);
-
-    // Sculpted 0.0625m expressive head + tousled layered explorer hair
     this.headGroup.position.set(0, 1.36, 0);
-    this.headGroup.add(rig.headMesh);
-    this.bodyTiltGroup.add(this.headGroup);
 
-    // Sculpted 0.125m wooden-framed canvas hang glider
-    this.gliderGroup.add(rig.gliderMesh);
+    this.bodyTiltGroup.add(
+      this.leftLegPivot,
+      this.rightLegPivot,
+      this.leftArmPivot,
+      this.rightArmPivot,
+      this.headGroup
+    );
+
+    const rig = buildPlayerRigMeshes(initialAppearance);
+    this.mountRigMeshes(rig, true);
+
     this.gliderGroup.position.set(0, 2.2, 0.05);
     this.gliderGroup.scale.setScalar(0.001);
     this.gliderGroup.visible = false;
@@ -141,7 +138,71 @@ export class VoxelTraveler {
     this.contactShadow.position.y = 0.03;
     this.root.add(this.contactShadow);
 
+    // Warm portable light for the Wayfarer Lantern shop upgrade (disabled at 0 until owned & dark)
+    this.lanternLight = new THREE.PointLight(0xffbe63, 0, 17, 1.5);
+    this.lanternLight.position.set(0, 1.55, 0.28);
+    this.lanternLight.visible = false;
+    this.root.add(this.lanternLight);
+
     scene.add(this.root);
+  }
+
+  public setLanternGlow(intensity: number): void {
+    const clamped = Math.max(0, intensity);
+    this.lanternLight.intensity = clamped;
+    this.lanternLight.visible = clamped > 0.02;
+  }
+
+  private mountRigMeshes(
+    rig: ReturnType<typeof buildPlayerRigMeshes>,
+    mountGlider: boolean
+  ): void {
+    const clearPivot = (pivot: THREE.Group) => {
+      while (pivot.children.length > 0) {
+        const child = pivot.children[0];
+        pivot.remove(child);
+        safeDisposeObject3D(child);
+      }
+    };
+
+    clearPivot(this.leftLegPivot);
+    clearPivot(this.rightLegPivot);
+    clearPivot(this.leftArmPivot);
+    clearPivot(this.rightArmPivot);
+    clearPivot(this.headGroup);
+
+    if (this.torsoMesh) {
+      this.bodyTiltGroup.remove(this.torsoMesh);
+      safeDisposeObject3D(this.torsoMesh);
+    }
+    if (this.scarfTail) {
+      this.bodyTiltGroup.remove(this.scarfTail);
+      safeDisposeObject3D(this.scarfTail);
+    }
+
+    this.leftLegPivot.add(rig.leftLegMesh);
+    this.rightLegPivot.add(rig.rightLegMesh);
+    this.leftArmPivot.add(rig.leftArmMesh);
+    this.rightArmPivot.add(rig.rightArmMesh);
+    this.headGroup.add(rig.headMesh);
+
+    this.torsoMesh = rig.torsoMesh;
+    this.bodyTiltGroup.add(this.torsoMesh);
+
+    this.scarfTail = rig.scarfTailMesh;
+    this.scarfTail.position.set(0.12, 1.28, -0.26);
+    this.bodyTiltGroup.add(this.scarfTail);
+
+    if (mountGlider) {
+      this.gliderGroup.add(rig.gliderMesh);
+    } else {
+      safeDisposeObject3D(rig.gliderMesh);
+    }
+  }
+
+  public applyAppearance(appearance: CharacterAppearance): void {
+    const rig = buildPlayerRigMeshes(appearance);
+    this.mountRigMeshes(rig, false);
   }
 
   public spawnAt(x: number, y: number, z: number, yaw: number): void {
@@ -153,11 +214,46 @@ export class VoxelTraveler {
     this.isGliding = false;
     this.isClimbing = false;
     this.isSailing = false;
+    this.isRidingCaravan = false;
+    this.isRidingShip = false;
+    this.isSitting = false;
+    this.isSpyglassActive = false;
+    this.root.visible = true;
     this.isGrounded = false;
     this.glideDeploy = 0;
     this.camInitialized = false;
     this.root.position.copy(this.position);
     this.root.rotation.y = this.facingYaw;
+  }
+
+  public standUp(): void {
+    this.isSitting = false;
+  }
+
+  /**
+   * Lets the traveler sit down anywhere on solid ground to rest and admire the view,
+   * or smoothly stand back up when toggled again.
+   */
+  public toggleSitting(): boolean {
+    if (this.isSitting) {
+      this.isSitting = false;
+      return false;
+    }
+    if (
+      !this.isGrounded ||
+      this.isSwimming ||
+      this.isGliding ||
+      this.isClimbing ||
+      this.isSailing ||
+      this.isRidingCaravan ||
+      this.isRidingShip
+    ) {
+      return false;
+    }
+    this.isSitting = true;
+    this.velocity.set(0, 0, 0);
+    this.speed = 0;
+    return true;
   }
 
   public updateSeatedInBoat(
@@ -166,10 +262,13 @@ export class VoxelTraveler {
     boatYaw: number,
     boatSpeed: number,
     camera: THREE.PerspectiveCamera,
-    world: WorldCollisionQuery
+    world: WorldCollisionQuery,
+    sailDeployed = false,
+    isRowing = false
   ): void {
     const safeDt = Math.min(dt, 0.05);
     this.isSailing = true;
+    this.isSitting = false;
     this.isGliding = false;
     this.isClimbing = false;
     this.isSwimming = false;
@@ -183,27 +282,40 @@ export class VoxelTraveler {
     this.root.position.copy(this.position);
     this.root.rotation.y = this.facingYaw;
 
-    // Seated rowing / tiller-holding posture
+    // Seated rowing OR relaxed tiller-holding posture under sail
     this.glideDeploy = THREE.MathUtils.damp(this.glideDeploy, 0, 10, safeDt);
     this.gliderGroup.visible = this.glideDeploy > 0.02;
     this.gliderGroup.scale.setScalar(Math.max(0.001, this.glideDeploy));
 
-    this.walkCycle += safeDt * (boatSpeed > 0.5 ? 3.2 + boatSpeed * 0.4 : 1.5);
-    const rowSwing = boatSpeed > 0.5 && boatSpeed < 9.5 ? Math.sin(this.walkCycle) * 0.25 : 0;
+    this.walkCycle += safeDt * (isRowing ? 3.2 + boatSpeed * 0.45 : 1.5);
+    const rowSwing = isRowing && !sailDeployed ? Math.sin(this.walkCycle) * 0.28 : 0;
 
     this.bodyTiltGroup.position.y = THREE.MathUtils.damp(this.bodyTiltGroup.position.y, -0.34, 12, safeDt);
-    this.bodyTiltGroup.rotation.x = THREE.MathUtils.damp(this.bodyTiltGroup.rotation.x, 0.08 + rowSwing * 0.35, 8, safeDt);
+    const targetTorsoPitch = sailDeployed ? -0.05 : 0.08 + rowSwing * 0.35;
+    this.bodyTiltGroup.rotation.x = THREE.MathUtils.damp(this.bodyTiltGroup.rotation.x, targetTorsoPitch, 8, safeDt);
     this.bodyTiltGroup.rotation.z = THREE.MathUtils.damp(this.bodyTiltGroup.rotation.z, 0, 8, safeDt);
 
     // Legs bent forward comfortably over the thwart bench
     this.leftLegPivot.rotation.x = THREE.MathUtils.damp(this.leftLegPivot.rotation.x, -1.25, 12, safeDt);
     this.rightLegPivot.rotation.x = THREE.MathUtils.damp(this.rightLegPivot.rotation.x, -1.25, 12, safeDt);
+    this.leftLegPivot.rotation.z = THREE.MathUtils.damp(this.leftLegPivot.rotation.z, -0.1, 10, safeDt);
+    this.rightLegPivot.rotation.z = THREE.MathUtils.damp(this.rightLegPivot.rotation.z, 0.1, 10, safeDt);
+    this.headGroup.rotation.x = THREE.MathUtils.damp(this.headGroup.rotation.x, 0, 8, safeDt);
+    this.headGroup.rotation.y = THREE.MathUtils.damp(this.headGroup.rotation.y, 0, 8, safeDt);
 
-    // Arms reaching out gently to hold the oar handles
-    this.leftArmPivot.rotation.x = THREE.MathUtils.damp(this.leftArmPivot.rotation.x, -0.82 + rowSwing, 10, safeDt);
-    this.rightArmPivot.rotation.x = THREE.MathUtils.damp(this.rightArmPivot.rotation.x, -0.82 + rowSwing, 10, safeDt);
-    this.leftArmPivot.rotation.z = THREE.MathUtils.damp(this.leftArmPivot.rotation.z, -0.26, 10, safeDt);
-    this.rightArmPivot.rotation.z = THREE.MathUtils.damp(this.rightArmPivot.rotation.z, 0.26, 10, safeDt);
+    if (sailDeployed) {
+      // Relaxed sailing pose: left arm resting easily at side, right arm lightly guiding the helm/tiller
+      this.leftArmPivot.rotation.x = THREE.MathUtils.damp(this.leftArmPivot.rotation.x, -0.22, 9, safeDt);
+      this.rightArmPivot.rotation.x = THREE.MathUtils.damp(this.rightArmPivot.rotation.x, 0.26, 9, safeDt);
+      this.leftArmPivot.rotation.z = THREE.MathUtils.damp(this.leftArmPivot.rotation.z, -0.14, 9, safeDt);
+      this.rightArmPivot.rotation.z = THREE.MathUtils.damp(this.rightArmPivot.rotation.z, 0.22, 9, safeDt);
+    } else {
+      // Arms reaching out to hold and pull the oar handles
+      this.leftArmPivot.rotation.x = THREE.MathUtils.damp(this.leftArmPivot.rotation.x, -0.82 + rowSwing, 10, safeDt);
+      this.rightArmPivot.rotation.x = THREE.MathUtils.damp(this.rightArmPivot.rotation.x, -0.82 + rowSwing, 10, safeDt);
+      this.leftArmPivot.rotation.z = THREE.MathUtils.damp(this.leftArmPivot.rotation.z, -0.26, 10, safeDt);
+      this.rightArmPivot.rotation.z = THREE.MathUtils.damp(this.rightArmPivot.rotation.z, 0.26, 10, safeDt);
+    }
 
     const windFlutter =
       Math.sin(performance.now() * 0.008) * (0.1 + Math.min(0.32, boatSpeed * 0.025));
@@ -214,7 +326,165 @@ export class VoxelTraveler {
     this.updateCamera(safeDt, camera, world);
   }
 
+  public updateAboardShip(
+    dt: number,
+    lookoutPos: THREE.Vector3,
+    shipYaw: number,
+    shipSpeed: number,
+    camera: THREE.PerspectiveCamera,
+    world: WorldCollisionQuery
+  ): void {
+    const safeDt = Math.min(dt, 0.05);
+    this.isRidingShip = true;
+    this.isRidingCaravan = false;
+    this.isSitting = false;
+    this.isSailing = false;
+    this.isGliding = false;
+    this.isClimbing = false;
+    this.isSwimming = false;
+    this.isGrounded = true;
+    this.isInCave = false;
+    this.speed = shipSpeed;
+    this.velocity.set(Math.sin(shipYaw) * shipSpeed, 0, Math.cos(shipYaw) * shipSpeed);
+
+    this.position.copy(lookoutPos);
+    this.facingYaw = shipYaw;
+    this.root.position.copy(this.position);
+    this.root.rotation.y = this.facingYaw;
+
+    this.glideDeploy = THREE.MathUtils.damp(this.glideDeploy, 0, 10, safeDt);
+    this.gliderGroup.visible = this.glideDeploy > 0.02;
+    this.gliderGroup.scale.setScalar(Math.max(0.001, this.glideDeploy));
+
+    // Proud standing lookout stance on the raised quarterdeck, leaning gently with the ocean swell
+    this.walkCycle += safeDt * 1.8;
+    const seaSway = Math.sin(this.walkCycle) * 0.035;
+    this.bodyTiltGroup.position.y = THREE.MathUtils.damp(this.bodyTiltGroup.position.y, 0, 10, safeDt);
+    this.bodyTiltGroup.rotation.x = THREE.MathUtils.damp(this.bodyTiltGroup.rotation.x, 0.04, 8, safeDt);
+    this.bodyTiltGroup.rotation.z = THREE.MathUtils.damp(this.bodyTiltGroup.rotation.z, seaSway, 8, safeDt);
+
+    this.leftLegPivot.rotation.x = THREE.MathUtils.damp(this.leftLegPivot.rotation.x, 0.04, 10, safeDt);
+    this.rightLegPivot.rotation.x = THREE.MathUtils.damp(this.rightLegPivot.rotation.x, -0.04, 10, safeDt);
+    this.leftLegPivot.rotation.z = THREE.MathUtils.damp(this.leftLegPivot.rotation.z, -0.06, 10, safeDt);
+    this.rightLegPivot.rotation.z = THREE.MathUtils.damp(this.rightLegPivot.rotation.z, 0.06, 10, safeDt);
+
+    // Hands resting lightly on the quarterdeck rail
+    this.leftArmPivot.rotation.x = THREE.MathUtils.damp(this.leftArmPivot.rotation.x, -0.34, 8, safeDt);
+    this.rightArmPivot.rotation.x = THREE.MathUtils.damp(this.rightArmPivot.rotation.x, -0.34, 8, safeDt);
+    this.leftArmPivot.rotation.z = THREE.MathUtils.damp(this.leftArmPivot.rotation.z, -0.1, 8, safeDt);
+    this.rightArmPivot.rotation.z = THREE.MathUtils.damp(this.rightArmPivot.rotation.z, 0.1, 8, safeDt);
+    this.headGroup.rotation.x = THREE.MathUtils.damp(this.headGroup.rotation.x, -0.04, 6, safeDt);
+    this.headGroup.rotation.y = THREE.MathUtils.damp(
+      this.headGroup.rotation.y,
+      Math.sin(this.walkCycle * 0.45) * 0.14,
+      5,
+      safeDt
+    );
+
+    const windFlutter =
+      Math.sin(performance.now() * 0.011) * (0.16 + Math.min(0.36, shipSpeed * 0.018));
+    this.scarfTail.rotation.x = -0.32 - Math.min(0.55, shipSpeed * 0.025) + windFlutter;
+    this.scarfTail.rotation.y = windFlutter * 1.1;
+    this.contactShadow.visible = false;
+
+    this.updateCamera(safeDt, camera, world);
+  }
+
+  public updateSeatedInCaravan(
+    dt: number,
+    seatPos: THREE.Vector3,
+    caravanYaw: number,
+    caravanSpeed: number,
+    camera: THREE.PerspectiveCamera,
+    world: WorldCollisionQuery
+  ): void {
+    const safeDt = Math.min(dt, 0.05);
+    this.isRidingCaravan = true;
+    this.isRidingShip = false;
+    this.isSitting = false;
+    this.isSailing = false;
+    this.isGliding = false;
+    this.isClimbing = false;
+    this.isSwimming = false;
+    this.isGrounded = true;
+    this.isInCave = false;
+    this.speed = caravanSpeed;
+    this.velocity.set(Math.sin(caravanYaw) * caravanSpeed, 0, Math.cos(caravanYaw) * caravanSpeed);
+
+    this.position.copy(seatPos);
+    this.facingYaw = caravanYaw;
+    this.root.position.copy(this.position);
+    this.root.rotation.y = this.facingYaw;
+
+    this.glideDeploy = THREE.MathUtils.damp(this.glideDeploy, 0, 10, safeDt);
+    this.gliderGroup.visible = this.glideDeploy > 0.02;
+    this.gliderGroup.scale.setScalar(Math.max(0.001, this.glideDeploy));
+
+    // Expressive seated passenger animation on the cushioned rear bench of the open-top wagon
+    this.walkCycle += safeDt * (2.0 + caravanSpeed * 0.22);
+    this.sitCycle += safeDt * 1.15;
+    const gentleSway = Math.sin(this.walkCycle * 0.8) * 0.04;
+    const roadJostle = Math.sin(this.walkCycle * 1.65) * 0.02;
+
+    // Hip sits flush on the rear bench cushion (leg pivot = 0.625, thigh bottom ~0.515 -> offset -0.50)
+    this.bodyTiltGroup.position.y = THREE.MathUtils.damp(this.bodyTiltGroup.position.y, -0.50, 14, safeDt);
+    this.bodyTiltGroup.rotation.x = THREE.MathUtils.damp(
+      this.bodyTiltGroup.rotation.x,
+      -0.08 + roadJostle,
+      8,
+      safeDt
+    );
+    this.bodyTiltGroup.rotation.z = THREE.MathUtils.damp(this.bodyTiltGroup.rotation.z, gentleSway, 8, safeDt);
+
+    // Legs bent comfortably forward over the bench with subtle carriage sway
+    this.leftLegPivot.rotation.x = THREE.MathUtils.damp(
+      this.leftLegPivot.rotation.x,
+      -1.38 + roadJostle * 0.8,
+      12,
+      safeDt
+    );
+    this.rightLegPivot.rotation.x = THREE.MathUtils.damp(
+      this.rightLegPivot.rotation.x,
+      -1.34 - roadJostle * 0.8,
+      12,
+      safeDt
+    );
+    this.leftLegPivot.rotation.z = THREE.MathUtils.damp(this.leftLegPivot.rotation.z, -0.15, 10, safeDt);
+    this.rightLegPivot.rotation.z = THREE.MathUtils.damp(this.rightLegPivot.rotation.z, 0.15, 10, safeDt);
+
+    // Hands resting casually on knees / open timber side rail
+    this.leftArmPivot.rotation.x = THREE.MathUtils.damp(
+      this.leftArmPivot.rotation.x,
+      -0.54 + roadJostle,
+      9,
+      safeDt
+    );
+    this.rightArmPivot.rotation.x = THREE.MathUtils.damp(
+      this.rightArmPivot.rotation.x,
+      -0.48 - roadJostle,
+      9,
+      safeDt
+    );
+    this.leftArmPivot.rotation.z = THREE.MathUtils.damp(this.leftArmPivot.rotation.z, 0.16, 9, safeDt);
+    this.rightArmPivot.rotation.z = THREE.MathUtils.damp(this.rightArmPivot.rotation.z, -0.16, 9, safeDt);
+
+    // Scenic gaze looking out across the passing open countryside
+    const lookYaw = Math.sin(this.sitCycle * 0.55) * 0.28;
+    const lookPitch = -0.02 + Math.sin(this.sitCycle * 0.9) * 0.04;
+    this.headGroup.rotation.y = THREE.MathUtils.damp(this.headGroup.rotation.y, lookYaw, 5, safeDt);
+    this.headGroup.rotation.x = THREE.MathUtils.damp(this.headGroup.rotation.x, lookPitch, 5, safeDt);
+
+    const windFlutter =
+      Math.sin(performance.now() * 0.009) * (0.12 + Math.min(0.32, caravanSpeed * 0.02));
+    this.scarfTail.rotation.x = -0.24 - Math.min(0.45, caravanSpeed * 0.026) + windFlutter;
+    this.scarfTail.rotation.y = windFlutter * 0.85;
+    this.contactShadow.visible = false;
+
+    this.updateCamera(safeDt, camera, world);
+  }
+
   public toggleGlider(hooks?: TravelerAudioHooks): void {
+    this.isSitting = false;
     if (this.isGliding) {
       this.isGliding = false;
       hooks?.onGliderToggle?.(false);
@@ -258,12 +528,19 @@ export class VoxelTraveler {
     }
 
     // Water & cave detection
+    const wasSwimming = this.isSwimming;
     const feetInWater = world.isWater(
       Math.floor(this.position.x),
       Math.floor(this.position.y + 0.45),
       Math.floor(this.position.z)
     );
     this.isSwimming = feetInWater || this.position.y < SEA_LEVEL + 0.35;
+    if (!wasSwimming && this.isSwimming) {
+      const plungeIntensity = Math.min(1.0, Math.max(0.32, Math.abs(this.velocity.y) / 11));
+      hooks?.onWaterSplash?.(plungeIntensity);
+    } else if (wasSwimming && !this.isSwimming) {
+      hooks?.onWaterSplash?.(0.38);
+    }
     if (this.isSwimming) {
       if (this.isGliding) {
         this.isGliding = false;
@@ -303,6 +580,24 @@ export class VoxelTraveler {
     _moveDir.set(ix, 0, iz);
     const hasMove = _moveDir.lengthSq() > 0.001;
     if (hasMove) _moveDir.normalize();
+
+    // --- STATE 0: SITTING TO REST ANYWHERE ON SOLID GROUND ---
+    if (this.isSitting) {
+      if (hasMove || jumpJustPressed || this.isSwimming || !this.isGrounded) {
+        this.isSitting = false;
+      } else {
+        this.velocity.set(0, 0, 0);
+        this.speed = 0;
+        this.bankAngle = THREE.MathUtils.damp(this.bankAngle, 0, 8, safeDt);
+        this.moveWithCollision(safeDt, world);
+        if (!this.isGrounded) {
+          this.isSitting = false;
+        }
+        this.animateRig(safeDt, surfaceY);
+        this.updateCamera(safeDt, camera, world);
+        return;
+      }
+    }
 
     // --- STATE 1: CLIFF CLIMBING ---
     if (this.isClimbing) {
@@ -389,7 +684,10 @@ export class VoxelTraveler {
       this.bankAngle = THREE.MathUtils.damp(this.bankAngle, 0, 8, safeDt);
     } else {
       // --- STATE 4: GROUNDED / AIRBORNE ---
-      const targetSpeed = hasMove ? (input.sprint ? 12.4 : 7.6) : 0;
+      const spyglassDamp = this.isSpyglassActive ? 0.55 : 1.0;
+      const targetSpeed = hasMove
+        ? (input.sprint ? 12.4 : 7.6) * this.speedMultiplier * spyglassDamp
+        : 0;
       const tx = hasMove ? _moveDir.x * targetSpeed : 0;
       const tz = hasMove ? _moveDir.z * targetSpeed : 0;
       const accel = this.isGrounded ? 13.5 : 5.5;
@@ -438,11 +736,14 @@ export class VoxelTraveler {
     this.speed = Math.hypot(this.velocity.x, this.velocity.z);
 
     if ((this.isGrounded || this.isSwimming) && this.speed > 1.2) {
-      this.stepAudioAccum += safeDt * (this.speed * 0.28);
+      this.stepAudioAccum += safeDt * (this.speed * 0.255);
       if (this.stepAudioAccum >= 1) {
         this.stepAudioAccum = 0;
-        hooks?.onFootstep?.(this.isSwimming);
+        hooks?.onFootstep?.(this.isSwimming, input.sprint);
       }
+    } else if (this.isGrounded || this.isSwimming) {
+      // Prime accumulator at rest so the very first step triggers promptly when starting to walk
+      this.stepAudioAccum = Math.max(this.stepAudioAccum, 0.72);
     }
 
     this.animateRig(safeDt, surfaceY);
@@ -756,13 +1057,15 @@ export class VoxelTraveler {
     this.gliderGroup.visible = this.glideDeploy > 0.02;
     this.gliderGroup.scale.setScalar(Math.max(0.001, this.glideDeploy));
 
-    const pitchLean = this.isClimbing
-      ? -0.08
-      : this.isGliding
-        ? 0.24
-        : this.isSwimming
-          ? 0.42
-          : Math.min(0.14, this.speed * 0.012);
+    const pitchLean = this.isSitting
+      ? -0.06
+      : this.isClimbing
+        ? -0.08
+        : this.isGliding
+          ? 0.24
+          : this.isSwimming
+            ? 0.42
+            : Math.min(0.14, this.speed * 0.012);
     this.bodyTiltGroup.rotation.x = THREE.MathUtils.damp(
       this.bodyTiltGroup.rotation.x,
       pitchLean,
@@ -776,7 +1079,38 @@ export class VoxelTraveler {
       dt
     );
 
-    if (this.isClimbing) {
+    if (this.isSitting) {
+      // Cozy, grounded sitting-to-rest animation (legs stretched slightly outward, hands on lap, calm gaze)
+      this.sitCycle += dt * 1.25;
+      const breath = Math.sin(this.sitCycle) * 0.025;
+      this.bodyTiltGroup.position.y = THREE.MathUtils.damp(this.bodyTiltGroup.position.y, -0.50, 11, dt);
+      this.bodyTiltGroup.rotation.x = THREE.MathUtils.damp(
+        this.bodyTiltGroup.rotation.x,
+        -0.06 + breath,
+        8,
+        dt
+      );
+      this.leftLegPivot.rotation.x = THREE.MathUtils.damp(this.leftLegPivot.rotation.x, -1.50, 11, dt);
+      this.rightLegPivot.rotation.x = THREE.MathUtils.damp(this.rightLegPivot.rotation.x, -1.44, 11, dt);
+      this.leftLegPivot.rotation.z = THREE.MathUtils.damp(this.leftLegPivot.rotation.z, -0.22, 10, dt);
+      this.rightLegPivot.rotation.z = THREE.MathUtils.damp(this.rightLegPivot.rotation.z, 0.22, 10, dt);
+      this.leftArmPivot.rotation.x = THREE.MathUtils.damp(this.leftArmPivot.rotation.x, -0.58 + breath, 9, dt);
+      this.rightArmPivot.rotation.x = THREE.MathUtils.damp(this.rightArmPivot.rotation.x, -0.52 - breath, 9, dt);
+      this.leftArmPivot.rotation.z = THREE.MathUtils.damp(this.leftArmPivot.rotation.z, 0.16, 9, dt);
+      this.rightArmPivot.rotation.z = THREE.MathUtils.damp(this.rightArmPivot.rotation.z, -0.16, 9, dt);
+      this.headGroup.rotation.y = THREE.MathUtils.damp(
+        this.headGroup.rotation.y,
+        Math.sin(this.sitCycle * 0.52) * 0.24,
+        4.5,
+        dt
+      );
+      this.headGroup.rotation.x = THREE.MathUtils.damp(
+        this.headGroup.rotation.x,
+        0.04 + Math.sin(this.sitCycle * 0.85) * 0.035,
+        4.5,
+        dt
+      );
+    } else if (this.isClimbing) {
       // Alternating arm reach & knee drive against cliff wall
       const reach = Math.sin(this.climbCycle);
       this.leftArmPivot.rotation.x = -2.15 + reach * 0.55;
@@ -785,6 +1119,10 @@ export class VoxelTraveler {
       this.rightArmPivot.rotation.z = 0.18;
       this.leftLegPivot.rotation.x = -0.35 - reach * 0.42;
       this.rightLegPivot.rotation.x = -0.35 + reach * 0.42;
+      this.leftLegPivot.rotation.z = THREE.MathUtils.damp(this.leftLegPivot.rotation.z, 0, 12, dt);
+      this.rightLegPivot.rotation.z = THREE.MathUtils.damp(this.rightLegPivot.rotation.z, 0, 12, dt);
+      this.headGroup.rotation.x = THREE.MathUtils.damp(this.headGroup.rotation.x, -0.15, 8, dt);
+      this.headGroup.rotation.y = THREE.MathUtils.damp(this.headGroup.rotation.y, 0, 8, dt);
       this.bodyTiltGroup.position.y = THREE.MathUtils.damp(this.bodyTiltGroup.position.y, 0, 10, dt);
     } else if (this.isGliding) {
       this.leftArmPivot.rotation.x = THREE.MathUtils.damp(this.leftArmPivot.rotation.x, -2.55, 10, dt);
@@ -793,16 +1131,24 @@ export class VoxelTraveler {
       this.rightArmPivot.rotation.z = THREE.MathUtils.damp(this.rightArmPivot.rotation.z, 0.22, 10, dt);
       this.leftLegPivot.rotation.x = THREE.MathUtils.damp(this.leftLegPivot.rotation.x, 0.35, 8, dt);
       this.rightLegPivot.rotation.x = THREE.MathUtils.damp(this.rightLegPivot.rotation.x, 0.22, 8, dt);
+      this.leftLegPivot.rotation.z = THREE.MathUtils.damp(this.leftLegPivot.rotation.z, 0, 12, dt);
+      this.rightLegPivot.rotation.z = THREE.MathUtils.damp(this.rightLegPivot.rotation.z, 0, 12, dt);
+      this.headGroup.rotation.x = THREE.MathUtils.damp(this.headGroup.rotation.x, 0, 8, dt);
+      this.headGroup.rotation.y = THREE.MathUtils.damp(this.headGroup.rotation.y, 0, 8, dt);
       this.bodyTiltGroup.position.y = THREE.MathUtils.damp(this.bodyTiltGroup.position.y, 0, 8, dt);
     } else if (this.speed > 0.35) {
       this.walkCycle += dt * (this.speed * 1.15);
       const swing = Math.sin(this.walkCycle) * (this.isSwimming ? 0.55 : 0.72);
       this.leftLegPivot.rotation.x = swing;
       this.rightLegPivot.rotation.x = -swing;
+      this.leftLegPivot.rotation.z = THREE.MathUtils.damp(this.leftLegPivot.rotation.z, 0, 12, dt);
+      this.rightLegPivot.rotation.z = THREE.MathUtils.damp(this.rightLegPivot.rotation.z, 0, 12, dt);
       this.leftArmPivot.rotation.x = -swing * 0.85;
       this.rightArmPivot.rotation.x = swing * 0.85;
       this.leftArmPivot.rotation.z = THREE.MathUtils.damp(this.leftArmPivot.rotation.z, 0, 10, dt);
       this.rightArmPivot.rotation.z = THREE.MathUtils.damp(this.rightArmPivot.rotation.z, 0, 10, dt);
+      this.headGroup.rotation.x = THREE.MathUtils.damp(this.headGroup.rotation.x, 0, 10, dt);
+      this.headGroup.rotation.y = THREE.MathUtils.damp(this.headGroup.rotation.y, 0, 10, dt);
       this.bodyTiltGroup.position.y = Math.abs(Math.cos(this.walkCycle)) * 0.08;
     } else {
       // Calm, grounded idle breathing (zero vertical bounce at rest!)
@@ -810,10 +1156,14 @@ export class VoxelTraveler {
       const breath = Math.sin(this.walkCycle) * 0.025;
       this.leftLegPivot.rotation.x = THREE.MathUtils.damp(this.leftLegPivot.rotation.x, 0, 12, dt);
       this.rightLegPivot.rotation.x = THREE.MathUtils.damp(this.rightLegPivot.rotation.x, 0, 12, dt);
+      this.leftLegPivot.rotation.z = THREE.MathUtils.damp(this.leftLegPivot.rotation.z, 0, 12, dt);
+      this.rightLegPivot.rotation.z = THREE.MathUtils.damp(this.rightLegPivot.rotation.z, 0, 12, dt);
       this.leftArmPivot.rotation.x = THREE.MathUtils.damp(this.leftArmPivot.rotation.x, breath, 10, dt);
       this.rightArmPivot.rotation.x = THREE.MathUtils.damp(this.rightArmPivot.rotation.x, -breath, 10, dt);
       this.leftArmPivot.rotation.z = THREE.MathUtils.damp(this.leftArmPivot.rotation.z, 0.05, 10, dt);
       this.rightArmPivot.rotation.z = THREE.MathUtils.damp(this.rightArmPivot.rotation.z, -0.05, 10, dt);
+      this.headGroup.rotation.x = THREE.MathUtils.damp(this.headGroup.rotation.x, 0, 8, dt);
+      this.headGroup.rotation.y = THREE.MathUtils.damp(this.headGroup.rotation.y, 0, 8, dt);
       this.bodyTiltGroup.position.y = THREE.MathUtils.damp(this.bodyTiltGroup.position.y, 0, 14, dt);
     }
 
@@ -825,6 +1175,7 @@ export class VoxelTraveler {
     const heightAboveGround = Math.max(0, this.position.y - (surfaceY + 1));
     const shadowVis = Math.max(0, 1 - heightAboveGround / 8);
     this.contactShadow.visible = shadowVis > 0.02 && !this.isSwimming && !this.isClimbing;
+    this.contactShadow.scale.setScalar(this.isSitting ? 1.24 : 1.0);
     (this.contactShadow.material as THREE.MeshBasicMaterial).opacity = 0.48 * shadowVis;
   }
 
@@ -833,18 +1184,82 @@ export class VoxelTraveler {
     camera: THREE.PerspectiveCamera,
     world: WorldCollisionQuery
   ): void {
-    const targetFov = this.isGliding ? 73 : this.isSailing ? (this.speed > 10 ? 70 : 66) : this.speed > 10 ? 66 : 62;
-    if (Math.abs(camera.fov - targetFov) > 0.05) {
-      camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 5, dt);
+    const targetFov = this.isSpyglassActive
+      ? this.spyglassFov
+      : this.isGliding
+        ? 73
+        : this.isRidingShip
+          ? 71
+          : this.isRidingCaravan
+            ? 67
+            : this.isSitting
+              ? 58
+              : this.isSailing
+                ? this.speed > 10
+                  ? 70
+                  : 66
+                : this.speed > 10
+                  ? 66
+                  : 62;
+    const fovLambda = this.isSpyglassActive ? 11 : 6;
+    if (Math.abs(camera.fov - targetFov) > 0.04) {
+      camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, fovLambda, dt);
       camera.updateProjectionMatrix();
+    }
+
+    // First-person Brass Spyglass optical view (hide avatar so hat/head never clip the lens)
+    this.root.visible = !this.isSpyglassActive;
+    if (this.isSpyglassActive) {
+      const eyeY = this.position.y + (this.isSitting ? 1.15 : this.isSailing ? 1.85 : 1.78);
+      const cosP = Math.cos(this.camPitch);
+      const sinP = Math.sin(this.camPitch);
+      const dirX = Math.sin(this.camYaw) * cosP;
+      const dirY = -sinP;
+      const dirZ = Math.cos(this.camYaw) * cosP;
+
+      _desiredCamPos.set(this.position.x + dirX * 0.35, eyeY, this.position.z + dirZ * 0.35);
+      _camTarget.set(
+        _desiredCamPos.x + dirX * 40,
+        _desiredCamPos.y + dirY * 40,
+        _desiredCamPos.z + dirZ * 40
+      );
+
+      this.smoothCamPos.x = THREE.MathUtils.damp(this.smoothCamPos.x, _desiredCamPos.x, 18, dt);
+      this.smoothCamPos.y = THREE.MathUtils.damp(this.smoothCamPos.y, _desiredCamPos.y, 18, dt);
+      this.smoothCamPos.z = THREE.MathUtils.damp(this.smoothCamPos.z, _desiredCamPos.z, 18, dt);
+      this.smoothLookAt.copy(_camTarget);
+      this.camInitialized = true;
+
+      camera.position.copy(this.smoothCamPos);
+      camera.lookAt(this.smoothLookAt);
+      return;
     }
 
     const dist = this.isGliding
       ? this.camDistance + 2.4
-      : this.isSailing
-        ? this.camDistance + 2.1
-        : this.camDistance;
-    _camTarget.set(this.position.x, this.position.y + (this.isSailing ? 1.85 : 1.65), this.position.z);
+      : this.isRidingShip
+        ? this.camDistance + 7.2
+        : this.isRidingCaravan
+          ? this.camDistance + 2.8
+          : this.isSitting
+            ? Math.max(4.6, this.camDistance - 1.3)
+            : this.isSailing
+              ? this.camDistance + 2.1
+              : this.camDistance;
+    _camTarget.set(
+      this.position.x,
+      this.position.y +
+        (this.isRidingShip
+          ? 2.2
+          : this.isRidingCaravan
+            ? 1.35
+            : this.isSitting
+              ? 1.02
+              : this.isSailing
+                ? 1.85
+                : 1.65),
+      this.position.z
+    );
 
     const cosP = Math.cos(this.camPitch);
     const sinP = Math.sin(this.camPitch);
@@ -854,20 +1269,34 @@ export class VoxelTraveler {
 
     _desiredCamPos.set(_camTarget.x + ox, _camTarget.y + oy, _camTarget.z + oz);
 
+    const isPointSolid = (wx: number, wy: number, wz: number): boolean =>
+      world.isSolidFine
+        ? world.isSolidFine(wx, wy, wz)
+        : world.isSolid(Math.floor(wx), Math.floor(wy), Math.floor(wz));
+
     _rayDir.subVectors(_desiredCamPos, _camTarget);
     const fullLen = _rayDir.length();
-    if (fullLen > 0.5) {
+    let hitWall = false;
+    if (fullLen > 0.35) {
       _rayDir.divideScalar(fullLen);
+      // Perpendicular horizontal vector to test a narrow camera-frustum clearance envelope
+      const horizLen = Math.hypot(_rayDir.x, _rayDir.z) || 1;
+      const sideX = (-_rayDir.z / horizLen) * 0.22;
+      const sideZ = (_rayDir.x / horizLen) * 0.22;
       let safeDist = fullLen;
-      for (let d = 1.0; d <= fullLen; d += 0.45) {
+      for (let d = 0.35; d <= fullLen; d += 0.20) {
         const wx = _camTarget.x + _rayDir.x * d;
         const wy = _camTarget.y + _rayDir.y * d;
         const wz = _camTarget.z + _rayDir.z * d;
-        const hit = world.isSolidFine
-          ? world.isSolidFine(wx, wy, wz)
-          : world.isSolid(Math.floor(wx), Math.floor(wy), Math.floor(wz));
-        if (hit) {
-          safeDist = Math.max(1.5, d - 0.55);
+        if (
+          isPointSolid(wx, wy, wz) ||
+          isPointSolid(wx, wy + 0.18, wz) ||
+          isPointSolid(wx, wy - 0.16, wz) ||
+          isPointSolid(wx + sideX, wy, wz + sideZ) ||
+          isPointSolid(wx - sideX, wy, wz - sideZ)
+        ) {
+          hitWall = true;
+          safeDist = Math.max(0.42, d - 0.36);
           break;
         }
       }
@@ -879,9 +1308,15 @@ export class VoxelTraveler {
       this.smoothLookAt.copy(_camTarget);
       this.camInitialized = true;
     } else {
-      this.smoothCamPos.x = THREE.MathUtils.damp(this.smoothCamPos.x, _desiredCamPos.x, 12, dt);
-      this.smoothCamPos.y = THREE.MathUtils.damp(this.smoothCamPos.y, _desiredCamPos.y, 12, dt);
-      this.smoothCamPos.z = THREE.MathUtils.damp(this.smoothCamPos.z, _desiredCamPos.z, 12, dt);
+      const posLambda = hitWall ? 26 : 12;
+      this.smoothCamPos.x = THREE.MathUtils.damp(this.smoothCamPos.x, _desiredCamPos.x, posLambda, dt);
+      this.smoothCamPos.y = THREE.MathUtils.damp(this.smoothCamPos.y, _desiredCamPos.y, posLambda, dt);
+      this.smoothCamPos.z = THREE.MathUtils.damp(this.smoothCamPos.z, _desiredCamPos.z, posLambda, dt);
+
+      // Never let damped camera interpolation pass inside a solid cave/mine block (prevents X-ray clipping)
+      if (isPointSolid(this.smoothCamPos.x, this.smoothCamPos.y, this.smoothCamPos.z)) {
+        this.smoothCamPos.copy(_desiredCamPos);
+      }
 
       this.smoothLookAt.x = THREE.MathUtils.damp(this.smoothLookAt.x, _camTarget.x, 14, dt);
       this.smoothLookAt.y = THREE.MathUtils.damp(this.smoothLookAt.y, _camTarget.y, 14, dt);

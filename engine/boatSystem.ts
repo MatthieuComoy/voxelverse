@@ -23,7 +23,9 @@ export interface BoatActor {
   speed: number;
   turnVel: number;
   oarPhase: number;
+  sailDeployed: boolean;
   sailDeploy: number;
+  oarStow: number;
   bobPhase: number;
   oarAudioAccum: number;
 }
@@ -45,7 +47,7 @@ const _seatOut = new THREE.Vector3();
  * Manages drivable wooden voxel skiffs/sailboats:
  * - Moored harbor boats automatically tied alongside coastal piers
  * - Pocket skiff the traveler can launch near any riverbank, shore, or open sea
- * - Smooth rowing & hoisted-sail cruising physics, animated oars, glowing bow lantern, and water wake foam
+ * - Default manual rowing mode with animated oars, plus toggleable auto-cruising sail mode that stows the oars
  */
 export class BoatSystem {
   public readonly group = new THREE.Group();
@@ -89,6 +91,20 @@ export class BoatSystem {
     return this.activeBoat !== null;
   }
 
+  public isSailDeployed(): boolean {
+    return this.activeBoat !== null && this.activeBoat.sailDeployed;
+  }
+
+  /**
+   * Toggles between manual rowing (default) and automatic sail cruising (stows oars).
+   * Returns the new deployed state.
+   */
+  public toggleSail(): boolean {
+    if (!this.activeBoat) return false;
+    this.activeBoat.sailDeployed = !this.activeBoat.sailDeployed;
+    return this.activeBoat.sailDeployed;
+  }
+
   /**
    * Automatically moors wooden boats alongside harbor piers of active coastal settlements.
    */
@@ -104,10 +120,12 @@ export class BoatSystem {
         const pier = lm.piers[i];
         const perpX = -pier.dirZ;
         const perpZ = pier.dirX;
-        const side = i % 2 === 0 ? 1 : -1;
-        // Position boat floating peacefully beside the outer half of the pier
-        const bx = pier.startX + pier.dirX * (pier.length - 5) + perpX * (pier.width * 0.5 + 2.2) * side;
-        const bz = pier.startZ + pier.dirZ * (pier.length - 5) + perpZ * (pier.width * 0.5 + 2.2) * side;
+        // Keep the deep-water starboard (+1) berth of Grand Quays exclusively for the large packet ship!
+        const side = pier.isGrandQuay ? -1 : i % 2 === 0 ? 1 : -1;
+        const along = pier.isGrandQuay ? Math.max(8, pier.length - 12) : pier.length - 5;
+        // Position boat floating peacefully beside the pier
+        const bx = pier.startX + pier.dirX * along + perpX * (pier.width * 0.5 + 2.2) * side;
+        const bz = pier.startZ + pier.dirZ * along + perpZ * (pier.width * 0.5 + 2.2) * side;
         const col = worldGen.sampleColumn(Math.round(bx), Math.round(bz));
         if (col.height > SEA_LEVEL - 1) continue;
 
@@ -198,6 +216,9 @@ export class BoatSystem {
       this.playerBoat.yaw = yaw;
       this.playerBoat.speed = 0;
       this.playerBoat.turnVel = 0;
+      this.playerBoat.sailDeployed = false;
+      this.playerBoat.sailDeploy = 0;
+      this.playerBoat.oarStow = 0;
       this.playerBoat.group.position.set(x, WATER_SURFACE_Y, z);
       this.playerBoat.group.rotation.y = yaw;
       return this.playerBoat;
@@ -228,6 +249,8 @@ export class BoatSystem {
   public boardBoat(boat: BoatActor): void {
     this.activeBoat = boat;
     boat.turnVel = 0;
+    // Always start in oar mode by default when boarding
+    boat.sailDeployed = false;
   }
 
   /**
@@ -237,6 +260,7 @@ export class BoatSystem {
     const boat = this.activeBoat;
     if (!boat) return null;
     this.activeBoat = null;
+    boat.sailDeployed = false;
     boat.speed *= 0.25;
 
     // Scan outward for a dry solid block (pier, beach, riverbank) with clear headroom
@@ -270,12 +294,20 @@ export class BoatSystem {
     input: InputState | null,
     world: WorldCollisionQuery,
     nightFactor: number,
-    onOarStroke?: () => void
-  ): { seatPos: THREE.Vector3; yaw: number; speed: number } | null {
+    onOarStroke?: () => void,
+    sailingSpeedMult = 1,
+    sailingTurnMult = 1
+  ): { seatPos: THREE.Vector3; yaw: number; speed: number; sailDeployed: boolean; isRowing: boolean } | null {
     const safeDt = Math.min(dt, 0.05);
     this.clock += safeDt;
 
-    let activeSeatResult: { seatPos: THREE.Vector3; yaw: number; speed: number } | null = null;
+    let activeSeatResult: {
+      seatPos: THREE.Vector3;
+      yaw: number;
+      speed: number;
+      sailDeployed: boolean;
+      isRowing: boolean;
+    } | null = null;
 
     for (const b of this.boats) {
       const isActive = b === this.activeBoat;
@@ -283,17 +315,41 @@ export class BoatSystem {
       // Warm bow lantern glows vividly during golden hour & starlit night
       b.lanternMat.emissiveIntensity = 0.25 + nightFactor * 2.2;
 
+      let activelyRowing = false;
+
       if (isActive && input) {
         const throttle = (input.forward ? 1 : 0) - (input.backward ? 1 : 0);
         const steer = (input.left ? 1 : 0) - (input.right ? 1 : 0);
 
-        const maxFwd = input.sprint ? 14.2 : 8.6;
-        const targetSpeed = throttle > 0 ? maxFwd : throttle < 0 ? -3.8 : 0;
-        const accel = throttle !== 0 ? (input.sprint ? 3.4 : 4.6) : 2.1;
+        let targetSpeed = 0;
+        let accel = 2.2;
+
+        if (b.sailDeployed) {
+          // Sail deployed: automatic forward cruise without holding the forward key!
+          // Holding Backward trims/slows the boat gently for tight docking; Forward/Shift catches a brisker gust.
+          const autoCruiseSpeed = 12.6 * sailingSpeedMult;
+          if (throttle < 0) {
+            targetSpeed = 3.2 * sailingSpeedMult;
+            accel = 3.2;
+          } else if (throttle > 0 || input.sprint) {
+            targetSpeed = 14.6 * sailingSpeedMult;
+            accel = 2.8;
+          } else {
+            targetSpeed = autoCruiseSpeed;
+            accel = 2.5;
+          }
+        } else {
+          // Oars mode (default): manual propulsion with Forward/Backward keys only
+          const maxOarFwd = (input.sprint ? 9.2 : 7.4) * sailingSpeedMult;
+          targetSpeed = throttle > 0 ? maxOarFwd : throttle < 0 ? -3.8 : 0;
+          accel = throttle !== 0 ? 4.4 : 2.3;
+        }
+
         b.speed = THREE.MathUtils.damp(b.speed, targetSpeed, accel, safeDt);
 
         const steerFactor = 0.65 + Math.min(0.6, Math.abs(b.speed) / 10);
-        const targetTurnVel = steer * 1.85 * steerFactor * (b.speed < -0.5 ? -1 : 1);
+        const targetTurnVel =
+          steer * 1.85 * sailingTurnMult * steerFactor * (b.speed < -0.5 ? -1 : 1);
         b.turnVel = THREE.MathUtils.damp(b.turnVel, targetTurnVel, 7.5, safeDt);
         b.yaw += b.turnVel * safeDt;
 
@@ -317,31 +373,47 @@ export class BoatSystem {
           b.speed *= -0.15;
         }
 
-        // Unfurl sail smoothly when catching breeze at cruising speed / Sprint!
-        const sailTarget = b.speed > 5.2 && (input.sprint || b.speed > 7.4) ? 1 : 0;
-        b.sailDeploy = THREE.MathUtils.damp(b.sailDeploy, sailTarget, 4.5, safeDt);
+        // Smoothly unfurl/furl sail and stow/deploy oars according to explicit sail toggle
+        b.sailDeploy = THREE.MathUtils.damp(b.sailDeploy, b.sailDeployed ? 1 : 0, 5.2, safeDt);
+        b.oarStow = THREE.MathUtils.damp(b.oarStow, b.sailDeployed ? 1 : 0, 6.2, safeDt);
 
-        // Animated rowing oars when under oar power (or gentle trailing when under full sail)
-        if (Math.abs(b.speed) > 0.45 && b.sailDeploy < 0.72) {
-          const strokeRate = 2.6 + Math.abs(b.speed) * 0.48;
-          b.oarPhase += safeDt * strokeRate;
-          b.oarAudioAccum += safeDt * (strokeRate / (Math.PI * 2));
-          if (b.oarAudioAccum >= 1) {
-            b.oarAudioAccum = 0;
-            onOarStroke?.();
+        // Animate oars: active rowing in oar mode vs. neatly stowed inside the hull when under sail
+        if (!b.sailDeployed && b.oarStow < 0.35) {
+          if (Math.abs(b.speed) > 0.35 || throttle !== 0) {
+            activelyRowing = true;
+            const strokeDir = b.speed < -0.2 ? -1 : 1;
+            const strokeRate = 2.7 + Math.abs(b.speed) * 0.5;
+            b.oarPhase += safeDt * strokeRate * strokeDir;
+            b.oarAudioAccum += safeDt * (strokeRate / (Math.PI * 2));
+            if (b.oarAudioAccum >= 1) {
+              b.oarAudioAccum = 0;
+              onOarStroke?.();
+            }
+            const sweep = Math.sin(b.oarPhase) * 0.52;
+            const dip = Math.cos(b.oarPhase) * 0.24;
+            b.leftOar.rotation.x = THREE.MathUtils.damp(b.leftOar.rotation.x, 0, 10, safeDt);
+            b.rightOar.rotation.x = THREE.MathUtils.damp(b.rightOar.rotation.x, 0, 10, safeDt);
+            b.leftOar.rotation.y = THREE.MathUtils.damp(b.leftOar.rotation.y, sweep, 14, safeDt);
+            b.leftOar.rotation.z = THREE.MathUtils.damp(b.leftOar.rotation.z, -0.22 + dip, 14, safeDt);
+            b.rightOar.rotation.y = THREE.MathUtils.damp(b.rightOar.rotation.y, -sweep, 14, safeDt);
+            b.rightOar.rotation.z = THREE.MathUtils.damp(b.rightOar.rotation.z, 0.22 - dip, 14, safeDt);
+          } else {
+            // Oars poised gently in the oarlocks, ready to row
+            b.leftOar.rotation.x = THREE.MathUtils.damp(b.leftOar.rotation.x, 0, 8, safeDt);
+            b.rightOar.rotation.x = THREE.MathUtils.damp(b.rightOar.rotation.x, 0, 8, safeDt);
+            b.leftOar.rotation.y = THREE.MathUtils.damp(b.leftOar.rotation.y, 0.08, 7, safeDt);
+            b.leftOar.rotation.z = THREE.MathUtils.damp(b.leftOar.rotation.z, -0.14, 7, safeDt);
+            b.rightOar.rotation.y = THREE.MathUtils.damp(b.rightOar.rotation.y, -0.08, 7, safeDt);
+            b.rightOar.rotation.z = THREE.MathUtils.damp(b.rightOar.rotation.z, 0.14, 7, safeDt);
           }
-          const sweep = Math.sin(b.oarPhase) * 0.52;
-          const dip = Math.cos(b.oarPhase) * 0.24;
-          b.leftOar.rotation.y = sweep;
-          b.leftOar.rotation.z = -0.22 + dip;
-          b.rightOar.rotation.y = -sweep;
-          b.rightOar.rotation.z = 0.22 - dip;
         } else {
-          // Tuck oars neatly while gliding under sail or drifting
-          b.leftOar.rotation.y = THREE.MathUtils.damp(b.leftOar.rotation.y, -0.58, 6, safeDt);
-          b.leftOar.rotation.z = THREE.MathUtils.damp(b.leftOar.rotation.z, -0.06, 6, safeDt);
-          b.rightOar.rotation.y = THREE.MathUtils.damp(b.rightOar.rotation.y, 0.58, 6, safeDt);
-          b.rightOar.rotation.z = THREE.MathUtils.damp(b.rightOar.rotation.z, 0.06, 6, safeDt);
+          // Stow oars neatly inside the boat hull along the port & starboard inner gunwales
+          b.leftOar.rotation.x = THREE.MathUtils.damp(b.leftOar.rotation.x, 0.05, 7, safeDt);
+          b.rightOar.rotation.x = THREE.MathUtils.damp(b.rightOar.rotation.x, 0.05, 7, safeDt);
+          b.leftOar.rotation.y = THREE.MathUtils.damp(b.leftOar.rotation.y, -Math.PI * 0.5, 7, safeDt);
+          b.leftOar.rotation.z = THREE.MathUtils.damp(b.leftOar.rotation.z, 0.02, 7, safeDt);
+          b.rightOar.rotation.y = THREE.MathUtils.damp(b.rightOar.rotation.y, Math.PI * 0.5, 7, safeDt);
+          b.rightOar.rotation.z = THREE.MathUtils.damp(b.rightOar.rotation.z, -0.02, 7, safeDt);
         }
 
         // Spawn gentle translucent wake foam behind the stern
@@ -358,19 +430,32 @@ export class BoatSystem {
           }
         }
       } else {
-        // Gentle idle drift damping for moored / unoccupied boats
+        // Gentle idle drift damping for moored / unoccupied boats (sail furled, oars stowed neatly inside)
+        b.sailDeployed = false;
         b.speed = THREE.MathUtils.damp(b.speed, 0, 2.5, safeDt);
         b.turnVel = THREE.MathUtils.damp(b.turnVel, 0, 4, safeDt);
-        b.sailDeploy = THREE.MathUtils.damp(b.sailDeploy, 0, 4, safeDt);
-        b.leftOar.rotation.y = THREE.MathUtils.damp(b.leftOar.rotation.y, -0.68, 5, safeDt);
-        b.leftOar.rotation.z = THREE.MathUtils.damp(b.leftOar.rotation.z, -0.04, 5, safeDt);
-        b.rightOar.rotation.y = THREE.MathUtils.damp(b.rightOar.rotation.y, 0.68, 5, safeDt);
-        b.rightOar.rotation.z = THREE.MathUtils.damp(b.rightOar.rotation.z, 0.04, 5, safeDt);
+        b.sailDeploy = THREE.MathUtils.damp(b.sailDeploy, 0, 4.5, safeDt);
+        b.oarStow = THREE.MathUtils.damp(b.oarStow, 1, 5, safeDt);
+        b.leftOar.rotation.x = THREE.MathUtils.damp(b.leftOar.rotation.x, 0.05, 5, safeDt);
+        b.rightOar.rotation.x = THREE.MathUtils.damp(b.rightOar.rotation.x, 0.05, 5, safeDt);
+        b.leftOar.rotation.y = THREE.MathUtils.damp(b.leftOar.rotation.y, -Math.PI * 0.5, 5, safeDt);
+        b.leftOar.rotation.z = THREE.MathUtils.damp(b.leftOar.rotation.z, 0.02, 5, safeDt);
+        b.rightOar.rotation.y = THREE.MathUtils.damp(b.rightOar.rotation.y, Math.PI * 0.5, 5, safeDt);
+        b.rightOar.rotation.z = THREE.MathUtils.damp(b.rightOar.rotation.z, -0.02, 5, safeDt);
       }
+
+      // Slide oar pivots cleanly between outer brass oarlocks (0) and stowed inner hull rails (1)
+      const stow = b.oarStow;
+      const oarX = THREE.MathUtils.lerp(0.86, 0.56, stow);
+      const oarY = THREE.MathUtils.lerp(0.56, 0.34, stow);
+      const oarZ = THREE.MathUtils.lerp(0.14, 0.12, stow);
+      b.leftOar.position.set(-oarX, oarY, oarZ);
+      b.rightOar.position.set(oarX, oarY, oarZ);
 
       // Billowing sail scale & soft wind flutter
       b.sailGroup.visible = b.sailDeploy > 0.03;
       b.sailGroup.scale.set(1, Math.max(0.05, b.sailDeploy), 1);
+      b.sailCloth.scale.z = 1 + b.sailDeploy * Math.min(0.45, Math.abs(b.speed) * 0.032);
       b.sailCloth.rotation.y =
         Math.sin(this.clock * 2.4 + b.bobPhase) * 0.08 - b.turnVel * 0.14;
 
@@ -396,6 +481,8 @@ export class BoatSystem {
           seatPos: _seatOut,
           yaw: b.yaw,
           speed: Math.abs(b.speed),
+          sailDeployed: b.sailDeployed,
+          isRowing: activelyRowing,
         };
       }
     }
@@ -513,7 +600,9 @@ export class BoatSystem {
       speed: 0,
       turnVel: 0,
       oarPhase: 0,
+      sailDeployed: false,
       sailDeploy: 0,
+      oarStow: isPlayerOwned ? 0 : 1,
       bobPhase: (x * 0.17 + z * 0.23) % (Math.PI * 2),
       oarAudioAccum: 0,
     };

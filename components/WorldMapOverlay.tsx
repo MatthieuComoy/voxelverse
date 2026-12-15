@@ -3,20 +3,26 @@ import {
   Anchor,
   Building2,
   Castle,
+  CheckCircle2,
   Compass,
   Crosshair,
   Crown,
   Fish,
   Flag,
+  Flame,
+  Gem,
   Hammer,
   HelpCircle,
   Home,
   Landmark,
   Minus,
-  Navigation,
+  Navigation2,
+  Package,
   Plus,
   Shield,
   Sparkles,
+  Star,
+  Sun,
   Trees,
   Wheat,
   X,
@@ -28,9 +34,11 @@ import {
   UI_STRINGS,
 } from '../i18n';
 import {
+  BiomePoiCategory,
   EconomyType,
   MapOverlaySnapshot,
   ProjectedMapMarker,
+  ProjectedQuestPin,
   SettlementTier,
 } from '../types';
 import { KingdomCrest } from './KingdomCrest';
@@ -50,7 +58,8 @@ interface WorldMapOverlayProps {
 
 function getTierIcon(
   tier: SettlementTier,
-  economy: EconomyType
+  economy: EconomyType,
+  poiCategory?: BiomePoiCategory
 ): React.ComponentType<{ className?: string }> {
   if (tier === 'capital') return Crown;
   if (tier === 'city') {
@@ -58,7 +67,28 @@ function getTierIcon(
   }
   if (tier === 'castle') return Castle;
   if (tier === 'farm') return Wheat;
+  if (tier === 'lighthouse') return Flame;
+  if (tier === 'observatory') return Sparkles;
+  if (tier === 'shrine') return Trees;
+  if (tier === 'stone_circle') return Sun;
   if (tier === 'ruins') return Landmark;
+  if (tier === 'biome_poi') {
+    switch (poiCategory) {
+      case 'monument':
+        return Landmark;
+      case 'nature':
+        return Trees;
+      case 'camp':
+        return Flame;
+      case 'sacred':
+        return Sparkles;
+      case 'craft':
+        return Hammer;
+      case 'ruin':
+      default:
+        return Compass;
+    }
+  }
   if (economy === 'maritime_fishing' || economy === 'maritime_trade') return Anchor;
   return Home;
 }
@@ -87,6 +117,16 @@ function getEconomyMeta(
       return { icon: Crown, shortLabel, textClass: 'text-[#a36c11]' };
     case 'frontier_defense':
       return { icon: Shield, shortLabel, textClass: 'text-[#a63d4a]' };
+    case 'coastal_beacon':
+      return { icon: Flame, shortLabel, textClass: 'text-[#c96a21]' };
+    case 'star_observatory':
+      return { icon: Sparkles, shortLabel, textClass: 'text-[#5558a8]' };
+    case 'sacred_grove':
+      return { icon: Trees, shortLabel, textClass: 'text-[#b3495d]' };
+    case 'megalith_mystery':
+      return { icon: Sun, shortLabel, textClass: 'text-[#2b7a78]' };
+    case 'biome_wonder':
+      return { icon: Compass, shortLabel, textClass: 'text-[#b8621b]' };
     case 'ancient_relic':
     default:
       return { icon: Sparkles, shortLabel, textClass: 'text-[#2b7a78]' };
@@ -97,10 +137,11 @@ const MarkerPin: React.FC<{
   lang: Language;
   marker: ProjectedMapMarker;
   isSelected: boolean;
+  compact: boolean;
   onSelect: (marker: ProjectedMapMarker) => void;
-}> = ({ lang, marker, isSelected, onSelect }) => {
+}> = ({ lang, marker, isSelected, compact, onSelect }) => {
   const s = UI_STRINGS[lang];
-  const TierIcon = getTierIcon(marker.tier, marker.economy);
+  const TierIcon = getTierIcon(marker.tier, marker.economy, marker.poiCategory);
   const econ = getEconomyMeta(marker.economy, lang);
   const EconIcon = econ.icon;
 
@@ -133,8 +174,33 @@ const MarkerPin: React.FC<{
   }
 
   const isCapital = marker.tier === 'capital';
-  const isRuins = marker.kind === 'ruins';
-  const accentColor = isRuins ? '#4a97b8' : marker.kingdomPrimaryHex;
+  const isDiscoverySite =
+    marker.kind === 'ruins' ||
+    marker.kind === 'lighthouse' ||
+    marker.kind === 'observatory' ||
+    marker.kind === 'shrine' ||
+    marker.kind === 'stone_circle' ||
+    marker.kind === 'biome_poi';
+  const accentColor =
+    marker.kind === 'biome_poi'
+      ? marker.poiCategory === 'nature'
+        ? '#3b8c5a'
+        : marker.poiCategory === 'sacred'
+          ? '#a85586'
+          : marker.poiCategory === 'camp'
+            ? '#c96f28'
+            : marker.poiCategory === 'craft'
+              ? '#8f5d32'
+              : '#c98a24'
+      : marker.kind === 'lighthouse'
+        ? '#d47c2a'
+        : marker.kind === 'observatory'
+          ? '#5b5ea8'
+          : marker.kind === 'shrine'
+            ? '#c4576a'
+            : isDiscoverySite
+              ? '#4a97b8'
+              : marker.kingdomPrimaryHex;
 
   return (
     <button
@@ -153,15 +219,21 @@ const MarkerPin: React.FC<{
       }}
     >
       <span
-        className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold text-[#3b2f23] shadow-md transition-transform group-hover:scale-105 whitespace-nowrap ${
-          isSelected ? 'ring-2 ring-[#4e9f6e]' : ''
+        className={`flex items-center gap-1.5 rounded-xl font-semibold text-[#3b2f23] shadow-md transition-transform group-hover:scale-105 whitespace-nowrap ${
+          compact ? 'px-2 py-0.5 text-[10.5px]' : 'px-2.5 py-1 text-[11px]'
+        } ${
+          isSelected
+            ? 'ring-2 ring-[#4e9f6e]'
+            : compact && isCapital
+              ? 'ring-1 ring-[#e39638]/70'
+              : ''
         }`}
         style={{
           backgroundColor: 'rgba(250, 246, 236, 0.96)',
           border: `1.5px solid ${accentColor}`,
         }}
       >
-        {!isRuins && (
+        {!isDiscoverySite && (
           <span
             className="h-2.5 w-1.5 rounded-sm shrink-0"
             style={{ backgroundColor: marker.kingdomPrimaryHex }}
@@ -169,21 +241,29 @@ const MarkerPin: React.FC<{
           />
         )}
         <TierIcon
-          className={`h-3.5 w-3.5 shrink-0 ${
-            isCapital ? 'text-[#c97a16]' : isRuins ? 'text-[#2b7a9e]' : 'text-[#5c4d3c]'
+          className={`${compact ? 'h-3 w-3' : 'h-3.5 w-3.5'} shrink-0 ${
+            isCapital
+              ? 'text-[#c97a16]'
+              : isDiscoverySite
+                ? econ.textClass
+                : 'text-[#5c4d3c]'
           }`}
         />
         <span>{marker.name}</span>
-        <span className="text-[#b5a790]" aria-hidden="true">
-          ·
-        </span>
-        <span className={`flex items-center gap-1 text-[10px] font-semibold ${econ.textClass}`}>
-          <EconIcon className="h-3 w-3 shrink-0" />
-          <span>{econ.shortLabel}</span>
-        </span>
-        <span className="font-mono-tabular text-[10px] font-normal text-[#766654]">
-          {marker.distanceFromPlayer}m
-        </span>
+        {!compact && (
+          <>
+            <span className="text-[#b5a790]" aria-hidden="true">
+              ·
+            </span>
+            <span className={`flex items-center gap-1 text-[10px] font-semibold ${econ.textClass}`}>
+              <EconIcon className="h-3 w-3 shrink-0" />
+              <span>{econ.shortLabel}</span>
+            </span>
+            <span className="font-mono-tabular text-[10px] font-normal text-[#766654]">
+              {marker.distanceFromPlayer}m
+            </span>
+          </>
+        )}
       </span>
       <span
         className="mt-0.5 h-2 w-0.5 rounded-full"
@@ -226,6 +306,9 @@ export const WorldMapOverlay: React.FC<WorldMapOverlayProps> = ({
     }
   };
 
+  const isKingdomScale = snapshot.zoomLevel < 35;
+  const compactPins = snapshot.zoomLevel < 42;
+
   return (
     <div className="pointer-events-none fixed inset-0 z-20 overflow-hidden select-none">
       {/* Projected Explored Kingdom Crests & Realm Titles */}
@@ -239,9 +322,15 @@ export const WorldMapOverlay: React.FC<WorldMapOverlayProps> = ({
           }}
         >
           <div className="flex items-center gap-2">
-            <KingdomCrest crest={k.crest} size={24} className="drop-shadow-md" />
+            <KingdomCrest
+              crest={k.crest}
+              size={isKingdomScale ? 30 : 24}
+              className="drop-shadow-md"
+            />
             <span
-              className="font-display text-xl sm:text-2xl font-semibold tracking-wide text-[#fffdf7] whitespace-nowrap"
+              className={`font-display font-semibold tracking-wide text-[#fffdf7] whitespace-nowrap ${
+                isKingdomScale ? 'text-2xl sm:text-3xl' : 'text-xl sm:text-2xl'
+              }`}
               style={{
                 textShadow: '0 2px 12px rgba(34, 26, 18, 0.85), 0 1px 3px rgba(34, 26, 18, 0.92)',
               }}
@@ -296,9 +385,71 @@ export const WorldMapOverlay: React.FC<WorldMapOverlayProps> = ({
           lang={lang}
           marker={marker}
           isSelected={activeSelection?.id === marker.id}
+          compact={compactPins}
           onSelect={handleSelectMarker}
         />
       ))}
+
+      {/* Projected Active Quest & Bounty Rumor Pins (visible even over Fog of War) */}
+      {snapshot.questPins.map((pin: ProjectedQuestPin) => {
+        const isReady = pin.status === 'ready_to_turn_in';
+        const PinIcon = isReady ? CheckCircle2 : Package;
+        const borderCol = isReady ? '#4e9f6e' : '#e39638';
+        return (
+          <button
+            key={`qpin_${pin.questId}`}
+            type="button"
+            onClick={() => {
+              onUiSound('tap', 1.12);
+              onPanTo(pin.worldX, pin.worldZ);
+            }}
+            title={`${pin.title} · ${pin.objectiveLabel} · ${pin.distanceFromPlayer}m`}
+            className="pointer-events-auto absolute -translate-x-1/2 -translate-y-full group flex flex-col items-center focus:outline-none cursor-pointer"
+            style={{
+              left: `${pin.screenX}px`,
+              top: `${pin.screenY}px`,
+              zIndex: pin.isPinned ? 14 : 12,
+            }}
+          >
+            <span
+              className="flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold shadow-lg transition-transform group-hover:scale-105 whitespace-nowrap"
+              style={{
+                backgroundColor: isReady ? '#eef8f1' : '#fff8e8',
+                color: '#3b2f23',
+                border: `2px solid ${borderCol}`,
+              }}
+            >
+              <PinIcon
+                className="h-3.5 w-3.5 shrink-0"
+                style={{ color: borderCol }}
+              />
+              {pin.isPinned && (
+                <Star className="h-3 w-3 shrink-0 fill-[#e39638] text-[#e39638]" />
+              )}
+              <span className="max-w-[150px] truncate">{pin.title}</span>
+              <span className="text-[#b5a790]" aria-hidden="true">
+                ·
+              </span>
+              <span className="font-mono-tabular text-[10px] font-medium text-[#766654]">
+                {pin.distanceFromPlayer}m
+              </span>
+            </span>
+            <span
+              className="mt-0.5 text-[10px] font-medium text-[#fffdf7] whitespace-nowrap"
+              style={{
+                textShadow: '0 1px 6px rgba(24, 20, 16, 0.95)',
+              }}
+            >
+              {pin.objectiveLabel}
+            </span>
+            <span
+              className="mt-0.5 h-2.5 w-0.5 rounded-full"
+              style={{ backgroundColor: borderCol }}
+              aria-hidden="true"
+            />
+          </button>
+        );
+      })}
 
       {/* Projected Traveler Position & Directional Arrow */}
       {snapshot.playerVisible && (
@@ -316,7 +467,7 @@ export const WorldMapOverlay: React.FC<WorldMapOverlayProps> = ({
               border: '2.5px solid #fffdf7',
             }}
           >
-            <Navigation
+            <Navigation2
               className="h-3.5 w-3.5 text-[#fffdf7] fill-[#fffdf7]"
               style={{ transform: `rotate(${playerDeg}deg)` }}
             />
@@ -457,12 +608,13 @@ export const WorldMapOverlay: React.FC<WorldMapOverlayProps> = ({
           <div className="flex items-center gap-1">
             <button
               type="button"
+              disabled={snapshot.zoomLevel <= 0}
               onClick={() => {
                 onUiSound('tap', 0.92);
                 onZoomOut();
               }}
               title={s.zoomOut}
-              className="ac-pressable flex h-7 w-7 items-center justify-center rounded-full bg-[#f2ead8] text-[#3b2f23] hover:bg-[#e8dec7] cursor-pointer"
+              className="ac-pressable flex h-7 w-7 items-center justify-center rounded-full bg-[#f2ead8] text-[#3b2f23] hover:bg-[#e8dec7] disabled:opacity-40 disabled:cursor-default cursor-pointer"
             >
               <Minus className="h-3.5 w-3.5" />
             </button>
@@ -471,12 +623,13 @@ export const WorldMapOverlay: React.FC<WorldMapOverlayProps> = ({
             </span>
             <button
               type="button"
+              disabled={snapshot.zoomLevel >= 100}
               onClick={() => {
                 onUiSound('tap', 1.08);
                 onZoomIn();
               }}
               title={s.zoomIn}
-              className="ac-pressable flex h-7 w-7 items-center justify-center rounded-full bg-[#f2ead8] text-[#3b2f23] hover:bg-[#e8dec7] cursor-pointer"
+              className="ac-pressable flex h-7 w-7 items-center justify-center rounded-full bg-[#f2ead8] text-[#3b2f23] hover:bg-[#e8dec7] disabled:opacity-40 disabled:cursor-default cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
             </button>

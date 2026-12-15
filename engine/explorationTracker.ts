@@ -16,9 +16,22 @@ export class ExplorationTracker {
   private seed = 0;
   private anchors: ExploredAnchor[] = [];
   private version = 0;
+  private radiusMultiplier = 1.0;
 
   public getVersion(): number {
     return this.version;
+  }
+
+  public setRadiusMultiplier(mult: number): void {
+    const next = Math.max(1.0, Math.min(2.0, mult));
+    if (Math.abs(next - this.radiusMultiplier) > 0.001) {
+      this.radiusMultiplier = next;
+      this.version++;
+    }
+  }
+
+  public getExploreRadius(): number {
+    return Math.round(MAP_EXPLORE_RADIUS * this.radiusMultiplier);
   }
 
   public loadForSeed(seed: number): void {
@@ -75,7 +88,7 @@ export class ExplorationTracker {
    * Keeps per-cell Fog of War distance checks ultra-fast during diorama rebuilds.
    */
   public getAnchorsNear(cx: number, cz: number, areaRadius: number): ExploredAnchor[] {
-    const maxDist = areaRadius + MAP_EXPLORE_RADIUS + 40;
+    const maxDist = areaRadius + this.getExploreRadius() + 40;
     const maxDistSq = maxDist * maxDist;
     const result: ExploredAnchor[] = [];
     for (let i = 0; i < this.anchors.length; i++) {
@@ -89,7 +102,7 @@ export class ExplorationTracker {
     return result;
   }
 
-  public isExplored(worldX: number, worldZ: number, radius = MAP_EXPLORE_RADIUS): boolean {
+  public isExplored(worldX: number, worldZ: number, radius = this.getExploreRadius()): boolean {
     const rSq = radius * radius;
     for (let i = this.anchors.length - 1; i >= 0; i--) {
       const a = this.anchors[i];

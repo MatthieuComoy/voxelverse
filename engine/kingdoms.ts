@@ -226,17 +226,17 @@ export class KingdomRegistry {
     const existing = this.cache.get(key);
     if (existing) return existing;
 
-    // Keep kingdom heartland jittered naturally inside its 1280m macro territory
-    const jx = (hash2D(cellX * 23 + 7, cellZ * 31 + 13, this.seed + 111) - 0.5) * 420;
-    const jz = (hash2D(cellX * 41 - 11, cellZ * 17 + 19, this.seed + 223) - 0.5) * 420;
+    // Keep kingdom heartland jittered naturally inside its 2400m macro territory
+    const jx = (hash2D(cellX * 23 + 7, cellZ * 31 + 13, this.seed + 111) - 0.5) * 680;
+    const jz = (hash2D(cellX * 41 - 11, cellZ * 17 + 19, this.seed + 223) - 0.5) * 680;
     // Center the origin kingdom gently near spawn so the traveler begins firmly inside a realm!
     const centerX =
       cellX === 0 && cellZ === 0
-        ? Math.round(jx * 0.35)
+        ? Math.round(jx * 0.28)
         : Math.round((cellX + 0.5) * KINGDOM_SECTOR_SIZE + jx);
     const centerZ =
       cellX === 0 && cellZ === 0
-        ? Math.round(jz * 0.35)
+        ? Math.round(jz * 0.28)
         : Math.round((cellZ + 0.5) * KINGDOM_SECTOR_SIZE + jz);
 
     // Ensure neighboring kingdoms pick distinct color palettes using a deterministic spatial hash + latin offset
@@ -305,9 +305,9 @@ export class KingdomRegistry {
   }
 
   private warpCoords(worldX: number, worldZ: number): [number, number] {
-    // Organic domain warp so kingdom borders curve naturally around valleys & ranges (~175m bend)
-    const wx = worldX + this.borderNoise.fbm2D(worldX * 0.0014 + 41, worldZ * 0.0014 - 27, 2) * 185;
-    const wz = worldZ + this.borderNoise.fbm2D(worldX * 0.0014 - 63, worldZ * 0.0014 + 52, 2) * 185;
+    // Organic domain warp so vast kingdom borders curve naturally around valleys & ranges (~280m bend)
+    const wx = worldX + this.borderNoise.fbm2D(worldX * 0.00082 + 41, worldZ * 0.00082 - 27, 2) * 280;
+    const wz = worldZ + this.borderNoise.fbm2D(worldX * 0.00082 - 63, worldZ * 0.00082 + 52, 2) * 280;
     return [wx, wz];
   }
 
@@ -348,7 +348,7 @@ export class KingdomRegistry {
 
     // Approximate perpendicular distance to the Voronoi frontier line
     const borderDistance = Math.max(0, (secondDist - bestDist) * 0.5);
-    const borderFactor = Math.max(0, Math.min(1, 1 - borderDistance / 130));
+    const borderFactor = Math.max(0, Math.min(1, 1 - borderDistance / 190));
 
     return { kingdom: best, neighbor: second, borderDistance, borderFactor };
   }

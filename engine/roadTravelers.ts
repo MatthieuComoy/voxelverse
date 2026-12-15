@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { SEA_LEVEL } from '../constants';
+import { ENTITY_LOAD_RADIUS, ENTITY_UNLOAD_RADIUS, SEA_LEVEL } from '../constants';
 import {
   KingdomDescriptor,
   LandmarkDescriptor,
@@ -7,7 +7,7 @@ import {
   RoadSegment,
 } from '../types';
 import { generateRoadLeaderIdentity } from './dialogue';
-import { sampleMeanderingRoadPoint } from './landmarks';
+import { distanceToMeanderingRoad, sampleMeanderingRoadPoint } from './landmarks';
 import {
   buildHumanoidRig,
   buildPackDonkeyRig,
@@ -117,7 +117,7 @@ export class RoadTravelerSystem {
     maxDist = 5.8
   ): { actor: TalkableRoadActor; dist: number } | null {
     const fwdX = Math.sin(camYaw);
-    const fwdZ = -Math.cos(camYaw);
+    const fwdZ = Math.cos(camYaw);
     let best: TalkableRoadActor | null = null;
     let bestDist = maxDist;
     let bestScore = Infinity;
@@ -161,22 +161,34 @@ export class RoadTravelerSystem {
     const roads = worldGen.landmarks.getNearbyRoads(playerPos.x, playerPos.z);
     const nearbyLandmarks = worldGen.landmarks.getNearbyLandmarks(playerPos.x, playerPos.z, 1);
     const keepKeys = new Set<string>();
-    const maxRoadDist = 260;
 
     for (const road of roads) {
       const roadLen = Math.hypot(road.bx - road.ax, road.bz - road.az);
       if (roadLen < 90) continue;
 
-      // Bounding check near player
-      const midX = (road.ax + road.bx) * 0.5;
-      const midZ = (road.az + road.bz) * 0.5;
-      if (Math.hypot(midX - playerPos.x, midZ - playerPos.z) > roadLen * 0.6 + maxRoadDist) {
+      const key = makeRoadKey(road);
+      const existing = this.partiesByRoad.get(key);
+      if (existing) {
+        const leader = existing.companions[0];
+        const leaderDist = leader
+          ? Math.hypot(leader.x - playerPos.x, leader.z - playerPos.z)
+          : Infinity;
+        if (leaderDist <= ENTITY_UNLOAD_RADIUS || existing.leaderIdentity.id === this.talkingActorId) {
+          keepKeys.add(key);
+        }
         continue;
       }
 
-      const key = makeRoadKey(road);
-      keepKeys.add(key);
-      if (this.partiesByRoad.has(key)) continue;
+      // Only consider roads whose actual curving/switchback path passes within 200m of the player
+      const roadDist = distanceToMeanderingRoad(playerPos.x, playerPos.z, road);
+      if (roadDist > ENTITY_LOAD_RADIUS) continue;
+
+      // Verify the party's deterministic spawn point along the road is within 200m before instantiating!
+      const startT = 0.18 + hash2D(road.ax, road.az, worldGen.seed + 401) * 0.64;
+      const startPt = sampleMeanderingRoadPoint(road, startT);
+      if (Math.hypot(startPt.x - playerPos.x, startPt.z - playerPos.z) > ENTITY_LOAD_RADIUS) {
+        continue;
+      }
 
       // Spawn a deterministic party on ~78% of nearby roads (more frequent on royal highways!)
       const roll = hash2D(road.ax * 0.07, road.bz * 0.07, worldGen.seed + 913);
@@ -197,9 +209,10 @@ export class RoadTravelerSystem {
 
       const party = this.createParty(key, partyKind, road, originLm, destLm, worldGen);
       this.partiesByRoad.set(key, party);
+      keepKeys.add(key);
     }
 
-    // Despawn far-away road parties cleanly
+    // Despawn road parties beyond 220m cleanly
     for (const [key, party] of this.partiesByRoad.entries()) {
       if (!keepKeys.has(key) && party.leaderIdentity.id !== this.talkingActorId) {
         for (const c of party.companions) {
@@ -219,7 +232,16 @@ export class RoadTravelerSystem {
     let best: LandmarkDescriptor | null = null;
     let bestD = Infinity;
     for (const lm of landmarks) {
-      if (lm.kind === 'ruins') continue;
+      if (
+        lm.kind === 'ruins' ||
+        lm.kind === 'lighthouse' ||
+        lm.kind === 'observatory' ||
+        lm.kind === 'shrine' ||
+        lm.kind === 'stone_circle' ||
+        lm.kind === 'biome_poi'
+      ) {
+        continue;
+      }
       const d = Math.hypot(lm.centerX - x, lm.centerZ - z);
       if (d < bestD) {
         bestD = d;
@@ -246,6 +268,10 @@ export class RoadTravelerSystem {
     const fromName = dir === 1 ? originLandmark.name : destLandmark.name;
     const toName = dir === 1 ? destLandmark.name : originLandmark.name;
 
+    const originBiome = worldGen.sampleColumn(
+      Math.round(originLandmark.centerX),
+      Math.round(originLandmark.centerZ)
+    ).biome;
     const leaderIdentity = generateRoadLeaderIdentity(
       partyKind,
       roadKey,
@@ -253,7 +279,8 @@ export class RoadTravelerSystem {
       fromName,
       toName,
       worldGen.seed,
-      kingdom
+      kingdom,
+      originBiome
     );
 
     const companions: RoadCompanion[] = [];
@@ -345,7 +372,8 @@ export class RoadTravelerSystem {
     playerPos: THREE.Vector3,
     sampleHeight: (x: number, z: number) => number,
     nightFactor: number,
-    onPartyGreet?: () => void
+    onPartyGreet?: (personality?: NpcIdentity['personality'], voiceSeed?: number) => void,
+    onPassingHoofStep?: (distanceScale: number) => void
   ): void {
     const safeDt = Math.min(dt, 0.05);
     const nowMs = performance.now();
@@ -358,12 +386,24 @@ export class RoadTravelerSystem {
 
       const distToPlayer = Math.hypot(playerPos.x - leader.x, playerPos.z - leader.z);
       const isTalking = this.talkingActorId === p.leaderIdentity.id;
+
+      // Hard 200m character culling: hide & pause road parties past 200m
+      if (!isTalking && distToPlayer > ENTITY_LOAD_RADIUS) {
+        for (const c of p.companions) {
+          c.group.visible = false;
+        }
+        continue;
+      }
+      for (const c of p.companions) {
+        c.group.visible = true;
+      }
+
       const shouldPauseForPlayer = isTalking || distToPlayer < 5.2;
 
       if (shouldPauseForPlayer) {
         if (!isTalking && p.greetCooldown <= 0) {
           p.greetCooldown = 16;
-          onPartyGreet?.();
+          onPartyGreet?.(p.leaderIdentity.personality, p.leaderIdentity.voiceSeed);
         }
       } else if (p.restTimer > 0) {
         p.restTimer -= safeDt;
@@ -426,7 +466,16 @@ export class RoadTravelerSystem {
             if (c.leftArm) c.leftArm.rotation.x = showLanterns ? -0.68 : -swing * 0.65;
             if (c.rightArm) c.rightArm.rotation.x = swing * 0.65;
           } else if (c.legs) {
+            const prevPhase = c.walkPhase;
             c.walkPhase += safeDt * 7.4;
+            if (
+              onPassingHoofStep &&
+              distToPlayer < 16 &&
+              Math.floor(c.walkPhase / Math.PI) !== Math.floor(prevPhase / Math.PI)
+            ) {
+              const distScale = Math.max(0.14, (1 - distToPlayer / 16) * 0.52);
+              onPassingHoofStep(distScale);
+            }
             const s = Math.sin(c.walkPhase) * 0.48;
             c.legs[0].rotation.x = s;
             c.legs[3].rotation.x = s;
@@ -537,6 +586,7 @@ export class RoadTravelerSystem {
   ): RoadCompanion {
     const seed = Math.abs(Math.round(followOffset * 53 + lateralOffset * 71 + kPrimary)) & 0xffff;
     const rig = buildPackDonkeyRig(kPrimary, kSecondary, seed);
+    rig.group.scale.setScalar(1.18);
 
     return {
       kind: 'donkey',

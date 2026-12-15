@@ -1,23 +1,38 @@
 import { VoxelId } from './types';
 
 export const CHUNK_SIZE = 16;
-export const CHUNK_HEIGHT = 112;
+export const CHUNK_HEIGHT = 168;
 export const SEA_LEVEL = 24;
 
-// Near detailed volumetric chunk radius
-export const NEAR_CHUNK_RADIUS = 7;
+// Near detailed volumetric chunk radius (9 chunks = 144m full voxel detail)
+export const NEAR_CHUNK_RADIUS = 9;
 
-// Distant Vista LOD Ring extends panoramic mountains, coastlines, valleys & church steeples to 520 blocks
-export const VISTA_INNER_RADIUS = 96;
-export const VISTA_OUTER_RADIUS = 520;
-export const VISTA_CELL_SIZE = 6;
+// 2-Tier Tiled Distant Vista LOD Horizon extends panoramic mountains, coastlines, forests & landmarks to 1,280 blocks!
+export const VISTA_INNER_RADIUS = 128;
+export const VISTA_MID_OUTER_RADIUS = 544;
+export const VISTA_OUTER_RADIUS = 1280;
+export const VISTA_TREE_MAX_RADIUS = 480;
+export const VISTA_CELL_SIZE = 8;
+export const VISTA_FAR_CELL_SIZE = 16;
+export const VISTA_MID_TILE_SIZE = 128; // 16x16 cells @ 8m
+export const VISTA_FAR_TILE_SIZE = 256; // 16x16 cells @ 16m
 
-// Macro geopolitical & settlement planning sector size (spans 5–8 Voronoi regions per vast Kingdom!)
-export const KINGDOM_SECTOR_SIZE = 1280;
-export const REGION_CELL_SIZE = 460;
+// Dynamic character, NPC, road party & wildlife loading/culling budget (no entities loaded beyond 200m)
+export const ENTITY_LOAD_RADIUS = 200;
+export const ENTITY_UNLOAD_RADIUS = 220;
+
+// Macro geopolitical & settlement planning sector size (2.4km Kingdoms owning 2–10 single-biome regions)
+export const KINGDOM_SECTOR_SIZE = 2400;
+export const REGION_CELL_SIZE = 900;
+
+// Strict global exclusion spheres between settlements (1000m/800m/400m) and inter-POI spacing (240m)
+export const EXCLUSION_RADIUS_CAPITAL = 1000;
+export const EXCLUSION_RADIUS_CITY = 800;
+export const EXCLUSION_RADIUS_VILLAGE = 400;
+export const EXCLUSION_RADIUS_POI = 240;
 
 // Legacy spacing reference retained for road & lookup bounds
-export const LANDMARK_CELL_SIZE = 320;
+export const LANDMARK_CELL_SIZE = 480;
 
 // 12 Curated Sunlit Medieval Heraldic Color Palettes [primary sRGB, secondary sRGB, accent sRGB]
 export interface HeraldryPaletteSpec {
@@ -153,8 +168,8 @@ export const VOXEL_PALETTE: Record<VoxelId, [number, number, number, number, num
   [VoxelId.ROOF_THATCH]: [0.83, 0.69, 0.34, 0.05, 0],
   [VoxelId.LANTERN]: [1.0, 0.78, 0.36, 0.01, 1],
   [VoxelId.WINDOW_LIT]: [1.0, 0.82, 0.45, 0.01, 1],
-  [VoxelId.GLOW_MOSS]: [0.24, 0.86, 0.74, 0.04, 1],
-  [VoxelId.CRYSTAL]: [0.38, 0.80, 1.0, 0.04, 1],
+  [VoxelId.GLOW_MOSS]: [0.22, 0.90, 0.76, 0.04, 1],
+  [VoxelId.CRYSTAL]: [0.30, 0.88, 1.0, 0.045, 1],
   [VoxelId.FLOWER_GOLD]: [0.99, 0.80, 0.20, 0.04, 0],
   [VoxelId.FLOWER_CORAL]: [0.94, 0.38, 0.34, 0.04, 0],
   [VoxelId.FLOWER_SKY]: [0.42, 0.76, 0.98, 0.04, 0],
@@ -215,84 +230,152 @@ export const VOXEL_PALETTE: Record<VoxelId, [number, number, number, number, num
   [VoxelId.BANNER_SECONDARY]: [0.94, 0.78, 0.26, 0.025, 0],
   [VoxelId.PIER_WOOD]: [0.48, 0.36, 0.25, 0.045, 0],
   [VoxelId.COASTAL_ROCK]: [0.37, 0.41, 0.46, 0.05, 0],
+  // Desert, Tropical Jungle & Frozen Tundra terrain, flora & regional architecture voxels
+  [VoxelId.RED_SANDSTONE]: [0.76, 0.44, 0.28, 0.045, 0],
+  [VoxelId.TEAL_GLAZE_TILE]: [0.14, 0.62, 0.64, 0.035, 0],
+  [VoxelId.JUNGLE_GRASS]: [0.17, 0.66, 0.24, 0.055, 0],
+  [VoxelId.TUNDRA_MOSS]: [0.64, 0.68, 0.56, 0.055, 0],
+  [VoxelId.TURF_ROOF]: [0.36, 0.48, 0.30, 0.06, 0],
+  [VoxelId.WOOD_PALM]: [0.58, 0.45, 0.31, 0.05, 0],
+  [VoxelId.LEAVES_PALM]: [0.27, 0.68, 0.26, 0.06, 0],
+  [VoxelId.WOOD_JUNGLE]: [0.38, 0.26, 0.17, 0.045, 0],
+  [VoxelId.LEAVES_JUNGLE]: [0.11, 0.54, 0.22, 0.065, 0],
+  [VoxelId.CACTUS]: [0.24, 0.58, 0.27, 0.05, 0],
+  [VoxelId.BAMBOO]: [0.46, 0.74, 0.26, 0.045, 0],
+  [VoxelId.SAMI_BLUE]: [0.14, 0.36, 0.74, 0.03, 0],
+  [VoxelId.MINE_RAIL]: [0.56, 0.59, 0.65, 0.02, 0],
+  [VoxelId.MINE_CART]: [0.42, 0.31, 0.22, 0.03, 0],
+  [VoxelId.ORE_IRON]: [0.64, 0.52, 0.44, 0.06, 0],
+  [VoxelId.ORE_GOLD]: [0.95, 0.76, 0.24, 0.055, 0],
+  [VoxelId.TORCH_SCONCE]: [1.0, 0.56, 0.16, 0.02, 1],
+  [VoxelId.CRYSTAL_AMETHYST]: [0.76, 0.42, 1.0, 0.05, 1],
 };
 
+// Precomputed O(1) bitflag lookup table for hot-path voxel predicates (chunk meshing & collision)
+const VF_PLANT = 1 << 0;
+const VF_LEAF = 1 << 1;
+const VF_WOOD = 1 << 2;
+const VF_KINGDOM_CLOTH = 1 << 3;
+const VF_PARTIAL_PROP = 1 << 4;
+const VF_OPAQUE = 1 << 5;
+const VF_SOLID = 1 << 6;
+const VF_EMISSIVE = 1 << 7;
+
+const VOXEL_FLAGS = new Uint8Array(256);
+
+const PLANT_IDS = [
+  VoxelId.FLOWER_GOLD,
+  VoxelId.FLOWER_CORAL,
+  VoxelId.FLOWER_SKY,
+  VoxelId.FLOWER_LAVENDER,
+  VoxelId.WHEAT_CROP,
+  VoxelId.TALL_GRASS,
+  VoxelId.FERN,
+  VoxelId.SHRUB,
+  VoxelId.BERRY_BUSH,
+  VoxelId.REED,
+  VoxelId.MUSHROOM,
+  VoxelId.ROCK_CLUSTER,
+];
+const LEAF_IDS = [
+  VoxelId.LEAVES_OAK,
+  VoxelId.LEAVES_PINE,
+  VoxelId.LEAVES_AUTUMN,
+  VoxelId.LEAVES_BIRCH,
+  VoxelId.LEAVES_SAKURA,
+  VoxelId.LEAVES_ACACIA,
+  VoxelId.LEAVES_WILLOW,
+  VoxelId.LEAVES_PALM,
+  VoxelId.LEAVES_JUNGLE,
+];
+const WOOD_IDS = [
+  VoxelId.WOOD_OAK,
+  VoxelId.WOOD_PINE,
+  VoxelId.WOOD_BIRCH,
+  VoxelId.WOOD_ACACIA,
+  VoxelId.WOOD_PALM,
+  VoxelId.WOOD_JUNGLE,
+  VoxelId.BAMBOO,
+];
+const CLOTH_IDS = [VoxelId.BANNER_PRIMARY, VoxelId.BANNER_SECONDARY, VoxelId.AWNING_STRIPE];
+const PARTIAL_IDS = [
+  VoxelId.CARPET_RED,
+  VoxelId.CARPET_BLUE,
+  VoxelId.FENCE_WOOD,
+  VoxelId.ANVIL_IRON,
+  VoxelId.TABLE_WOOD,
+  VoxelId.BREAD_SHELF,
+  VoxelId.FISH_CRATE,
+  VoxelId.LOG_STACK,
+  VoxelId.MINE_RAIL,
+  VoxelId.MINE_CART,
+  VoxelId.TORCH_SCONCE,
+  VoxelId.CRYSTAL,
+  VoxelId.CRYSTAL_AMETHYST,
+];
+const EMISSIVE_IDS = [
+  VoxelId.LANTERN,
+  VoxelId.WINDOW_LIT,
+  VoxelId.STAINED_GLASS,
+  VoxelId.INN_SIGN,
+  VoxelId.GLOW_MOSS,
+  VoxelId.CRYSTAL,
+  VoxelId.CRYSTAL_AMETHYST,
+  VoxelId.TORCH_SCONCE,
+  VoxelId.CAMPFIRE_EMBER,
+  VoxelId.FORGE_FIRE,
+];
+
+for (const id of PLANT_IDS) VOXEL_FLAGS[id] |= VF_PLANT;
+for (const id of LEAF_IDS) VOXEL_FLAGS[id] |= VF_LEAF;
+for (const id of WOOD_IDS) VOXEL_FLAGS[id] |= VF_WOOD;
+for (const id of CLOTH_IDS) VOXEL_FLAGS[id] |= VF_KINGDOM_CLOTH;
+for (const id of PARTIAL_IDS) VOXEL_FLAGS[id] |= VF_PARTIAL_PROP;
+for (const id of EMISSIVE_IDS) VOXEL_FLAGS[id] |= VF_EMISSIVE;
+
+for (let id = 1; id < 256; id++) {
+  if (id === VoxelId.WATER) continue;
+  const f = VOXEL_FLAGS[id];
+  if ((f & (VF_PLANT | VF_PARTIAL_PROP)) === 0) {
+    VOXEL_FLAGS[id] |= VF_OPAQUE;
+  }
+  if (
+    id !== VoxelId.CARPET_RED &&
+    id !== VoxelId.CARPET_BLUE &&
+    id !== VoxelId.MINE_RAIL &&
+    id !== VoxelId.TORCH_SCONCE &&
+    ((f & VF_PLANT) === 0 || id === VoxelId.ROCK_CLUSTER)
+  ) {
+    VOXEL_FLAGS[id] |= VF_SOLID;
+  }
+}
+
 export function isVoxelPlant(id: number): boolean {
-  return (
-    id === VoxelId.FLOWER_GOLD ||
-    id === VoxelId.FLOWER_CORAL ||
-    id === VoxelId.FLOWER_SKY ||
-    id === VoxelId.FLOWER_LAVENDER ||
-    id === VoxelId.WHEAT_CROP ||
-    id === VoxelId.TALL_GRASS ||
-    id === VoxelId.FERN ||
-    id === VoxelId.SHRUB ||
-    id === VoxelId.BERRY_BUSH ||
-    id === VoxelId.REED ||
-    id === VoxelId.MUSHROOM ||
-    id === VoxelId.ROCK_CLUSTER
-  );
+  return (VOXEL_FLAGS[id & 255] & VF_PLANT) !== 0;
 }
 
 export function isVoxelLeaf(id: number): boolean {
-  return (
-    id === VoxelId.LEAVES_OAK ||
-    id === VoxelId.LEAVES_PINE ||
-    id === VoxelId.LEAVES_AUTUMN ||
-    id === VoxelId.LEAVES_BIRCH ||
-    id === VoxelId.LEAVES_SAKURA ||
-    id === VoxelId.LEAVES_ACACIA ||
-    id === VoxelId.LEAVES_WILLOW
-  );
+  return (VOXEL_FLAGS[id & 255] & VF_LEAF) !== 0;
 }
 
 export function isVoxelWood(id: number): boolean {
-  return (
-    id === VoxelId.WOOD_OAK ||
-    id === VoxelId.WOOD_PINE ||
-    id === VoxelId.WOOD_BIRCH ||
-    id === VoxelId.WOOD_ACACIA
-  );
+  return (VOXEL_FLAGS[id & 255] & VF_WOOD) !== 0;
 }
 
 export function isVoxelKingdomCloth(id: number): boolean {
-  return (
-    id === VoxelId.BANNER_PRIMARY ||
-    id === VoxelId.BANNER_SECONDARY ||
-    id === VoxelId.AWNING_STRIPE
-  );
+  return (VOXEL_FLAGS[id & 255] & VF_KINGDOM_CLOTH) !== 0;
 }
 
 export function isVoxelPartialProp(id: number): boolean {
-  return (
-    id === VoxelId.CARPET_RED ||
-    id === VoxelId.CARPET_BLUE ||
-    id === VoxelId.FENCE_WOOD ||
-    id === VoxelId.ANVIL_IRON ||
-    id === VoxelId.TABLE_WOOD ||
-    id === VoxelId.BREAD_SHELF ||
-    id === VoxelId.FISH_CRATE ||
-    id === VoxelId.LOG_STACK
-  );
+  return (VOXEL_FLAGS[id & 255] & VF_PARTIAL_PROP) !== 0;
 }
 
 export function isVoxelOpaque(id: number): boolean {
-  return (
-    id !== VoxelId.AIR &&
-    id !== VoxelId.WATER &&
-    !isVoxelPlant(id) &&
-    !isVoxelPartialProp(id)
-  );
+  return (VOXEL_FLAGS[id & 255] & VF_OPAQUE) !== 0;
 }
 
 export function isVoxelSolidForCollision(id: number): boolean {
-  return (
-    id !== VoxelId.AIR &&
-    id !== VoxelId.WATER &&
-    id !== VoxelId.CARPET_RED &&
-    id !== VoxelId.CARPET_BLUE &&
-    (!isVoxelPlant(id) || id === VoxelId.ROCK_CLUSTER)
-  );
+  return (VOXEL_FLAGS[id & 255] & VF_SOLID) !== 0;
 }
 
 export function isVoxelFlower(id: number): boolean {
@@ -309,14 +392,5 @@ export function isVoxelWheat(id: number): boolean {
 }
 
 export function isVoxelEmissive(id: number): boolean {
-  return (
-    id === VoxelId.LANTERN ||
-    id === VoxelId.WINDOW_LIT ||
-    id === VoxelId.STAINED_GLASS ||
-    id === VoxelId.INN_SIGN ||
-    id === VoxelId.GLOW_MOSS ||
-    id === VoxelId.CRYSTAL ||
-    id === VoxelId.CAMPFIRE_EMBER ||
-    id === VoxelId.FORGE_FIRE
-  );
+  return (VOXEL_FLAGS[id & 255] & VF_EMISSIVE) !== 0;
 }

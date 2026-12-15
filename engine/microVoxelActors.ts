@@ -1,5 +1,18 @@
 import * as THREE from 'three';
 import { NpcRole } from '../types';
+import {
+  CharacterAppearance,
+  DEFAULT_APPEARANCE,
+  EYE_PALETTE,
+  HAIR_PALETTE,
+  OUTFIT_PALETTE,
+  SCARF_PALETTE,
+  SKIN_PALETTE,
+  buildCharacterHeadPalette,
+  clampAppearance,
+  generateRandomAppearance,
+  sculptCharacterHead,
+} from './characterCustomization';
 import { CustomPaletteEntry, VoxelMeshAccumulator, VoxelVolume } from './voxelVolumeMesher';
 
 /**
@@ -35,7 +48,9 @@ export function getSharedMicroVoxelMaterial(): THREE.MeshStandardMaterial {
 export function safeDisposeObject3D(obj: THREE.Object3D): void {
   obj.traverse((child) => {
     if (child instanceof THREE.Mesh) {
-      child.geometry.dispose();
+      if (!child.geometry.userData?.shared) {
+        child.geometry.dispose();
+      }
       const mat = child.material;
       if (Array.isArray(mat)) {
         for (const m of mat) {
@@ -45,7 +60,17 @@ export function safeDisposeObject3D(obj: THREE.Object3D): void {
           }
         }
       } else if (mat && !mat.userData?.shared) {
-        if ('map' in mat && mat.map) (mat.map as THREE.Texture).dispose();
+        if ('map' in mat && mat.map && !(mat.map as THREE.Texture).userData?.shared) {
+          (mat.map as THREE.Texture).dispose();
+        }
+        mat.dispose();
+      }
+    } else if (child instanceof THREE.Sprite) {
+      const mat = child.material;
+      if (mat && !mat.userData?.shared) {
+        if (mat.map && !mat.map.userData?.shared) {
+          mat.map.dispose();
+        }
         mat.dispose();
       }
     }
@@ -61,24 +86,181 @@ export function hexToPal(hex: number, jitter = 0.025, isEmissive = 0): CustomPal
 }
 
 /** Shades a 24-bit hex color by a scalar factor (e.g., 0.82 darker or 1.12 lighter). */
-function shadeHex(hex: number, factor: number): number {
+export function shadeHex(hex: number, factor: number): number {
   const r = Math.min(255, Math.max(0, Math.round(((hex >> 16) & 0xff) * factor)));
   const g = Math.min(255, Math.max(0, Math.round(((hex >> 8) & 0xff) * factor)));
   const b = Math.min(255, Math.max(0, Math.round((hex & 0xff) * factor)));
   return (r << 16) | (g << 8) | b;
 }
 
+/** Rasterizes a 3D line of voxels into a VoxelVolume with optional thickness radius (in voxels). */
+export function voxLine(
+  vol: VoxelVolume,
+  x0: number,
+  y0: number,
+  z0: number,
+  x1: number,
+  y1: number,
+  z1: number,
+  mat: number,
+  radius = 0
+): void {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const dz = z1 - z0;
+  const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz)) * 1.5));
+  const r2 = radius * radius + 0.25;
+  const ri = Math.ceil(radius);
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const cx = Math.round(x0 + dx * t);
+    const cy = Math.round(y0 + dy * t);
+    const cz = Math.round(z0 + dz * t);
+    if (ri <= 0) {
+      vol.set(cx, cy, cz, mat);
+    } else {
+      for (let oy = -ri; oy <= ri; oy++) {
+        for (let oz = -ri; oz <= ri; oz++) {
+          for (let ox = -ri; ox <= ri; ox++) {
+            if (ox * ox + oy * oy + oz * oz <= r2) {
+              vol.set(cx + ox, cy + oy, cz + oz, mat);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Fills a vertical (Y-axis) voxel cylinder or hollow ring in a VoxelVolume. */
+export function voxCylinderY(
+  vol: VoxelVolume,
+  cx: number,
+  cz: number,
+  y0: number,
+  y1: number,
+  rOuter: number,
+  mat: number,
+  rInner = 0
+): void {
+  const rMax = Math.ceil(rOuter);
+  const rOut2 = rOuter * rOuter;
+  const rIn2 = rInner > 0 ? rInner * rInner : -1;
+  const ya = Math.round(Math.min(y0, y1));
+  const yb = Math.round(Math.max(y0, y1));
+  for (let y = ya; y <= yb; y++) {
+    for (let dz = -rMax; dz <= rMax; dz++) {
+      for (let dx = -rMax; dx <= rMax; dx++) {
+        const d2 = dx * dx + dz * dz;
+        if (d2 <= rOut2 && d2 >= rIn2) {
+          vol.set(Math.round(cx + dx), y, Math.round(cz + dz), mat);
+        }
+      }
+    }
+  }
+}
+
+/** Fills an X-axis disk or ring (ideal for spoked wagon wheels in the YZ plane). */
+export function voxDiskX(
+  vol: VoxelVolume,
+  x0: number,
+  x1: number,
+  cy: number,
+  cz: number,
+  rOuter: number,
+  mat: number,
+  rInner = 0
+): void {
+  const rMax = Math.ceil(rOuter);
+  const rOut2 = rOuter * rOuter;
+  const rIn2 = rInner > 0 ? rInner * rInner : -1;
+  const xa = Math.round(Math.min(x0, x1));
+  const xb = Math.round(Math.max(x0, x1));
+  for (let x = xa; x <= xb; x++) {
+    for (let dy = -rMax; dy <= rMax; dy++) {
+      for (let dz = -rMax; dz <= rMax; dz++) {
+        const d2 = dy * dy + dz * dz;
+        if (d2 <= rOut2 && d2 >= rIn2) {
+          vol.set(x, Math.round(cy + dy), Math.round(cz + dz), mat);
+        }
+      }
+    }
+  }
+}
+
+/** Fills a Z-axis disk or ring (ideal for ship helm wheels, portholes & windmill hubs in the XY plane). */
+export function voxDiskZ(
+  vol: VoxelVolume,
+  cx: number,
+  cy: number,
+  z0: number,
+  z1: number,
+  rOuter: number,
+  mat: number,
+  rInner = 0
+): void {
+  const rMax = Math.ceil(rOuter);
+  const rOut2 = rOuter * rOuter;
+  const rIn2 = rInner > 0 ? rInner * rInner : -1;
+  const za = Math.round(Math.min(z0, z1));
+  const zb = Math.round(Math.max(z0, z1));
+  for (let z = za; z <= zb; z++) {
+    for (let dy = -rMax; dy <= rMax; dy++) {
+      for (let dx = -rMax; dx <= rMax; dx++) {
+        const d2 = dx * dx + dy * dy;
+        if (d2 <= rOut2 && d2 >= rIn2) {
+          vol.set(Math.round(cx + dx), Math.round(cy + dy), z, mat);
+        }
+      }
+    }
+  }
+}
+
+/** Fills a sculpted 3D voxel ellipsoid (ideal for stones, cushions, barrels, bird bodies). */
+export function voxEllipsoid(
+  vol: VoxelVolume,
+  cx: number,
+  cy: number,
+  cz: number,
+  rx: number,
+  ry: number,
+  rz: number,
+  mat: number
+): void {
+  const mx = Math.ceil(rx);
+  const my = Math.ceil(ry);
+  const mz = Math.ceil(rz);
+  for (let y = -my; y <= my; y++) {
+    const ny = ry > 0 ? y / ry : 0;
+    for (let z = -mz; z <= mz; z++) {
+      const nz = rz > 0 ? z / rz : 0;
+      for (let x = -mx; x <= mx; x++) {
+        const nx = rx > 0 ? x / rx : 0;
+        if (nx * nx + ny * ny + nz * nz <= 1.0) {
+          vol.set(Math.round(cx + x), Math.round(cy + y), Math.round(cz + z), mat);
+        }
+      }
+    }
+  }
+}
+
 /**
  * Compiles a local VoxelVolume into a single face-culled, 4-corner AO-shaded THREE.Mesh.
  * (offsetX, offsetY, offsetZ) places voxel grid corner (0,0,0) in local pivot space.
  */
-function compileVolumeMesh(
+export function compileVolumeMesh(
   vol: VoxelVolume,
   palette: Record<number, CustomPaletteEntry>,
   offsetX: number,
   offsetY: number,
   offsetZ: number,
-  options?: { castShadow?: boolean; receiveShadow?: boolean; seed?: number }
+  options?: {
+    castShadow?: boolean;
+    receiveShadow?: boolean;
+    seed?: number;
+    material?: THREE.Material;
+    sharedGeometry?: boolean;
+  }
 ): THREE.Mesh {
   const acc = new VoxelMeshAccumulator();
   acc.appendVolume(vol, {
@@ -88,25 +270,90 @@ function compileVolumeMesh(
     customPalette: palette,
     seed: options?.seed ?? 101,
   });
-  const { opaqueGeometry } = acc.build();
-  const geo = opaqueGeometry ?? new THREE.BufferGeometry();
-  const mesh = new THREE.Mesh(geo, getSharedMicroVoxelMaterial());
+  const { opaqueGeometry, emissiveGeometry } = acc.build();
+  const geo = opaqueGeometry ?? emissiveGeometry ?? new THREE.BufferGeometry();
+  if (options?.sharedGeometry) {
+    geo.userData.shared = true;
+  }
+  const mesh = new THREE.Mesh(geo, options?.material ?? getSharedMicroVoxelMaterial());
   mesh.castShadow = options?.castShadow ?? true;
   mesh.receiveShadow = options?.receiveShadow ?? true;
   return mesh;
 }
 
 /**
- * Shared sculpted dusk lantern with dark iron cage, brass cap & animated amber core.
+ * Compiles a VoxelVolume that contains both opaque AND emissive voxels (isEmissive = 1)
+ * into a pair of crisp face-culled meshes sharing one parent Group, returning the
+ * per-rig emissive material so lanterns / windows can pulse dynamically at dusk.
+ */
+export function compileVolumeWithEmissive(
+  vol: VoxelVolume,
+  palette: Record<number, CustomPaletteEntry>,
+  offsetX: number,
+  offsetY: number,
+  offsetZ: number,
+  options?: {
+    castShadow?: boolean;
+    receiveShadow?: boolean;
+    seed?: number;
+    emissiveColor?: number;
+    emissiveIntensity?: number;
+    emissiveMaterial?: THREE.MeshStandardMaterial;
+  }
+): {
+  group: THREE.Group;
+  opaqueMesh: THREE.Mesh | null;
+  emissiveMesh: THREE.Mesh | null;
+  emissiveMat: THREE.MeshStandardMaterial | null;
+} {
+  const acc = new VoxelMeshAccumulator();
+  acc.appendVolume(vol, {
+    worldX: offsetX,
+    worldY: offsetY,
+    worldZ: offsetZ,
+    customPalette: palette,
+    seed: options?.seed ?? 101,
+  });
+  const { opaqueGeometry, emissiveGeometry } = acc.build();
+  const group = new THREE.Group();
+  let opaqueMesh: THREE.Mesh | null = null;
+  let emissiveMesh: THREE.Mesh | null = null;
+  let emissiveMat: THREE.MeshStandardMaterial | null = options?.emissiveMaterial ?? null;
+
+  if (opaqueGeometry) {
+    opaqueMesh = new THREE.Mesh(opaqueGeometry, getSharedMicroVoxelMaterial());
+    opaqueMesh.castShadow = options?.castShadow ?? true;
+    opaqueMesh.receiveShadow = options?.receiveShadow ?? true;
+    group.add(opaqueMesh);
+  }
+  if (emissiveGeometry) {
+    if (!emissiveMat) {
+      emissiveMat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        emissive: options?.emissiveColor ?? 0xffa838,
+        emissiveIntensity: options?.emissiveIntensity ?? 0.5,
+        roughness: 0.35,
+      });
+    }
+    emissiveMesh = new THREE.Mesh(emissiveGeometry, emissiveMat);
+    emissiveMesh.castShadow = false;
+    emissiveMesh.receiveShadow = false;
+    group.add(emissiveMesh);
+  }
+  return { group, opaqueMesh, emissiveMesh, emissiveMat };
+}
+
+/**
+ * Shared sculpted dusk lantern with dark iron cage, brass cap & animated amber voxel core.
  */
 export function buildVoxelLantern(): {
   group: THREE.Group;
   glowMat: THREE.MeshStandardMaterial;
 } {
-  const group = new THREE.Group();
   const P: Record<number, CustomPaletteEntry> = {
-    1: hexToPal(0x2d323b, 0.02), // wrought iron
-    2: hexToPal(0xd6a446, 0.02), // brass cap & handle
+    1: hexToPal(0x2d323b, 0.02),       // wrought iron cage
+    2: hexToPal(0xd6a446, 0.02),       // brass cap & handle
+    3: hexToPal(0xffe6a6, 0.015, 1),   // warm glowing amber core (emissive voxel)
   };
   const v = new VoxelVolume(4, 6, 4, MV);
   // Base plate
@@ -116,26 +363,25 @@ export function buildVoxelLantern(): {
   v.fillBox(3, 1, 0, 3, 3, 0, 1);
   v.fillBox(0, 1, 3, 0, 3, 3, 1);
   v.fillBox(3, 1, 3, 3, 3, 3, 1);
+  // Glowing 2x3x2 voxel glass core
+  v.fillBox(1, 1, 1, 2, 3, 2, 3);
   // Brass hood + finial + loop handle
   v.fillBox(0, 4, 0, 3, 4, 3, 2);
   v.fillBox(1, 5, 1, 2, 5, 2, 2);
 
-  const frameMesh = compileVolumeMesh(v, P, -2 * MV, -5 * MV, -2 * MV, {
-    castShadow: false,
-    receiveShadow: false,
-    seed: 71,
-  });
-  group.add(frameMesh);
-
   const glowMat = new THREE.MeshStandardMaterial({
-    color: 0xffe4a0,
+    vertexColors: true,
     emissive: 0xffa838,
     emissiveIntensity: 0.4,
     roughness: 0.35,
   });
-  const core = new THREE.Mesh(new THREE.BoxGeometry(2.2 * MV, 2.8 * MV, 2.2 * MV), glowMat);
-  core.position.set(0, -2.5 * MV, 0);
-  group.add(core);
+
+  const { group } = compileVolumeWithEmissive(v, P, -2 * MV, -5 * MV, -2 * MV, {
+    castShadow: false,
+    receiveShadow: false,
+    seed: 71,
+    emissiveMaterial: glowMat,
+  });
 
   return { group, glowMat };
 }
@@ -155,25 +401,26 @@ export interface PlayerRigMeshes {
   gliderMesh: THREE.Mesh;
 }
 
-export function buildPlayerRigMeshes(): PlayerRigMeshes {
+export function buildPlayerRigMeshes(rawAppearance?: CharacterAppearance): PlayerRigMeshes {
+  const appearance = clampAppearance(rawAppearance ?? DEFAULT_APPEARANCE);
+  const outfitHex = OUTFIT_PALETTE[appearance.outfitColorIdx].hex;
+  const scarfHex = SCARF_PALETTE[appearance.scarfColorIdx].hex;
+  const skinHex = SKIN_PALETTE[appearance.skinToneIdx].hex;
+
   const P: Record<number, CustomPaletteEntry> = {
-    1: hexToPal(0x257191, 0.025), // adventurer teal tunic
-    2: hexToPal(0x1b546d, 0.02),  // tunic shadow / trim
-    3: hexToPal(0x19495e, 0.02),  // trouser slate-teal
-    4: hexToPal(0x5a361e, 0.03),  // dark leather (boots, belt, pack)
-    5: hexToPal(0x7c4e2d, 0.03),  // warm saddle leather (cuffs, straps)
-    6: hexToPal(0xdca84c, 0.02),  // gleaming brass (buckle, clasps)
-    7: hexToPal(0xf2c8a0, 0.015), // warm skin
-    8: hexToPal(0xe3b18a, 0.015), // skin nose / ear blush
-    9: hexToPal(0x3f2718, 0.03),  // tousled chestnut hair
-    10: hexToPal(0x573723, 0.025), // hair sunlit highlight
-    11: hexToPal(0xde4d33, 0.025), // crimson explorer scarf
-    12: hexToPal(0xb63722, 0.02),  // scarf fold shadow
-    13: hexToPal(0xe3b14d, 0.03),  // golden rolled bedroll
-    14: hexToPal(0xf3ebd8, 0.02),  // cream undershirt collar / boot laces
-    15: hexToPal(0x181f2b, 0.01),  // deep crisp eyes
-    16: hexToPal(0xffffff, 0.0),   // tiny bright eye sparkle
-    17: hexToPal(0x382112, 0.02),  // boot sole
+    1: hexToPal(outfitHex, 0.025),                  // explorer tunic
+    2: hexToPal(shadeHex(outfitHex, 0.76), 0.02),   // tunic shadow / trim
+    3: hexToPal(shadeHex(outfitHex, 0.64), 0.02),   // trouser deep tone
+    4: hexToPal(0x5a361e, 0.03),                    // dark leather (boots, belt, pack)
+    5: hexToPal(0x7c4e2d, 0.03),                    // warm saddle leather (cuffs, straps)
+    6: hexToPal(0xdca84c, 0.02),                    // gleaming brass (buckle, clasps)
+    7: hexToPal(skinHex, 0.015),                    // selected skin tone
+    8: hexToPal(shadeHex(skinHex, 0.88), 0.015),    // shaded skin / hand crease
+    11: hexToPal(scarfHex, 0.025),                  // explorer scarf
+    12: hexToPal(shadeHex(scarfHex, 0.78), 0.02),   // scarf fold shadow
+    13: hexToPal(0xe3b14d, 0.03),                   // golden rolled bedroll
+    14: hexToPal(0xf3ebd8, 0.02),                   // cream undershirt collar / boot laces
+    17: hexToPal(0x382112, 0.02),                   // boot sole
   };
 
   // --- Legs (4×10×5 voxels -> 0.25 × 0.625 × 0.3125m; pivot at top y = 0.62m) ---
@@ -196,10 +443,8 @@ export function buildPlayerRigMeshes(): PlayerRigMeshes {
   const rightLegMesh = buildLeg(17);
 
   // --- Torso + Belt + Brass Buckle + Backpack + Rolled Bedroll + Scarf Collar ---
-  // Grid X: 10 (0..9 -> -0.3125..+0.3125), Y: 13 (0..12 -> y = 0.625..1.4375), Z: 12 (0..11 -> -0.50..+0.25)
-  // Center Z of body is z = 7..8 (4..10 is torso front/back)
   const tv = new VoxelVolume(10, 13, 12, MV);
-  // Base teal tunic (z = 5..10, y = 0..10)
+  // Base tunic (z = 5..10, y = 0..9)
   tv.fillBox(0, 0, 5, 9, 9, 10, 1);
   // Tunic hem trim & side seams
   tv.fillBox(0, 0, 5, 9, 0, 10, 2);
@@ -214,7 +459,7 @@ export function buildPlayerRigMeshes(): PlayerRigMeshes {
   // Shoulder pack straps down front chest
   tv.fillBox(2, 3, 10, 2, 9, 10, 5);
   tv.fillBox(7, 3, 10, 7, 9, 10, 5);
-  // Backpack on back (z = 1..4, y = 2..9)
+  // Backpack on back (z = 1..4, y = 2..8)
   tv.fillBox(1, 2, 1, 8, 8, 4, 4);
   // Backpack top flap & leather trim
   tv.fillBox(1, 6, 1, 8, 8, 1, 5);
@@ -229,7 +474,7 @@ export function buildPlayerRigMeshes(): PlayerRigMeshes {
   // Leather bedroll tie straps
   tv.fillBox(2, 9, 1, 2, 11, 4, 4);
   tv.fillBox(7, 9, 1, 7, 11, 4, 4);
-  // Cozy wrapped crimson scarf collar (y = 10..11, z = 4..11)
+  // Cozy wrapped scarf collar (y = 10..11, z = 4..11)
   tv.fillBox(1, 10, 5, 8, 11, 10, 11);
   tv.fillBox(2, 10, 11, 7, 11, 11, 11);
   tv.fillBox(3, 10, 11, 6, 10, 11, 12);
@@ -237,7 +482,7 @@ export function buildPlayerRigMeshes(): PlayerRigMeshes {
 
   const torsoMesh = compileVolumeMesh(tv, P, -5 * MV, 0.625, -8 * MV, { seed: 23 });
 
-  // --- Billowing Voxel Scarf Tail (pivot at (0.12, 1.24, -0.30)) ---
+  // --- Billowing Voxel Scarf Tail (pivot at (0.12, 1.28, -0.26)) ---
   const sv = new VoxelVolume(4, 3, 10, MV);
   sv.fillBox(0, 1, 6, 3, 2, 9, 11);
   sv.fillBox(0, 1, 2, 3, 1, 6, 11);
@@ -269,42 +514,15 @@ export function buildPlayerRigMeshes(): PlayerRigMeshes {
   const leftArmMesh = buildArm(false);
   const rightArmMesh = buildArm(true);
 
-  // --- Expressive Micro-Voxel Head + Tousled Explorer Hair (10×10×10) ---
-  const hv = new VoxelVolume(10, 10, 10, MV);
-  // Head skin cube (x = 1..8, y = 0..7, z = 1..8)
-  hv.fillBox(1, 0, 1, 8, 7, 8, 7);
-  // Cute ears on left/right sides
-  hv.fillBox(0, 2, 4, 0, 4, 5, 8);
-  hv.fillBox(9, 2, 4, 9, 4, 5, 8);
-  // Subtle warm nose & rosy cheeks on front (+Z = 8)
-  hv.fillBox(4, 2, 8, 5, 2, 8, 8);
-  hv.set(2, 2, 8, 8);
-  hv.set(7, 2, 8, 8);
-  // Crisp voxel eyes with tiny white highlight
-  hv.fillBox(2, 3, 8, 3, 4, 8, 15);
-  hv.fillBox(6, 3, 8, 7, 4, 8, 15);
-  hv.set(2, 4, 8, 16);
-  hv.set(6, 4, 8, 16);
-  // Tousled chestnut hair crown, back, sideburns & swept bangs
-  hv.fillBox(1, 7, 1, 8, 8, 8, 9);
-  hv.fillBox(2, 9, 2, 7, 9, 7, 9);
-  hv.fillBox(3, 9, 4, 6, 9, 6, 10); // sunlit hair tuft
-  // Back hair layers
-  hv.fillBox(1, 2, 0, 8, 7, 1, 9);
-  hv.fillBox(2, 1, 0, 7, 2, 0, 9);
-  // Side locks framing face
-  hv.fillBox(0, 4, 1, 0, 7, 6, 9);
-  hv.fillBox(9, 4, 1, 9, 7, 6, 9);
-  hv.fillBox(1, 5, 1, 1, 7, 7, 9);
-  hv.fillBox(8, 5, 1, 8, 7, 7, 9);
-  // Swept asymmetrical bangs across forehead (z = 8..9)
-  hv.fillBox(1, 6, 8, 8, 8, 9, 9);
-  hv.fillBox(1, 5, 8, 3, 6, 9, 9);
-  hv.fillBox(5, 6, 9, 7, 7, 9, 10);
-  hv.set(4, 5, 9, 9);
-  hv.set(8, 5, 8, 9);
-
-  const headMesh = compileVolumeMesh(hv, P, -5 * MV, 0, -5 * MV, { seed: 41 });
+  // --- Expressive 16×16×16 Customizable Micro-Voxel Head (30×30×30×30 styles!) ---
+  const hv = new VoxelVolume(16, 16, 16, MV);
+  const { palette: headPalette, slots: headSlots } = buildCharacterHeadPalette(
+    appearance,
+    hexToPal,
+    shadeHex
+  );
+  sculptCharacterHead(hv, appearance, headSlots);
+  const headMesh = compileVolumeMesh(hv, headPalette, -8 * MV, -1 * MV, -8 * MV, { seed: 41 });
 
   // --- Sculpted Wooden-Framed Canvas Hang Glider (at BV = 0.125m) ---
   const GP: Record<number, CustomPaletteEntry> = {
@@ -365,6 +583,59 @@ export function buildPlayerRigMeshes(): PlayerRigMeshes {
     headMesh,
     scarfTailMesh,
     gliderMesh,
+  };
+}
+
+/**
+ * Builds an articulated standalone player preview rig for the 3D Character Creator stage.
+ */
+export function buildPlayerPreviewGroup(appearance: CharacterAppearance): {
+  group: THREE.Group;
+  leftLeg: THREE.Group;
+  rightLeg: THREE.Group;
+  leftArm: THREE.Group;
+  rightArm: THREE.Group;
+  head: THREE.Group;
+  scarfTail: THREE.Mesh;
+} {
+  const rig = buildPlayerRigMeshes(appearance);
+  // Preview doesn't display the hang glider — dispose its geometry cleanly immediately.
+  rig.gliderMesh.geometry.dispose();
+
+  const group = new THREE.Group();
+
+  const leftLeg = new THREE.Group();
+  leftLeg.position.set(-0.16, 0.625, 0);
+  leftLeg.add(rig.leftLegMesh);
+
+  const rightLeg = new THREE.Group();
+  rightLeg.position.set(0.16, 0.625, 0);
+  rightLeg.add(rig.rightLegMesh);
+
+  const leftArm = new THREE.Group();
+  leftArm.position.set(-0.4, 1.22, 0);
+  leftArm.add(rig.leftArmMesh);
+
+  const rightArm = new THREE.Group();
+  rightArm.position.set(0.4, 1.22, 0);
+  rightArm.add(rig.rightArmMesh);
+
+  const head = new THREE.Group();
+  head.position.set(0, 1.36, 0);
+  head.add(rig.headMesh);
+
+  rig.scarfTailMesh.position.set(0.12, 1.28, -0.26);
+
+  group.add(leftLeg, rightLeg, rig.torsoMesh, rig.scarfTailMesh, leftArm, rightArm, head);
+
+  return {
+    group,
+    leftLeg,
+    rightLeg,
+    leftArm,
+    rightArm,
+    head,
+    scarfTail: rig.scarfTailMesh,
   };
 }
 
@@ -448,14 +719,21 @@ export function buildHumanoidRig(spec: HumanoidSpec): HumanoidRig {
     seed,
   } = spec;
 
-  const skinHex = SKIN_TONES[seededPick(seed, 1, SKIN_TONES.length)];
+  // Full 30×30×30×30 randomized character appearance for every town NPC & road traveler!
+  const npcAppearance = generateRandomAppearance(seed, true);
+  if (kind === 'scholar' && npcAppearance.eyeStyle < 16) {
+    npcAppearance.eyeStyle = 16 + seededPick(seed, 77, 3); // scholar glasses / monocle
+  }
+
+  const skinHex = SKIN_PALETTE[npcAppearance.skinToneIdx].hex;
   const hairHex =
     kind === 'priest' || kind === 'mayor'
       ? seededPick(seed, 2, 2) === 0
         ? 0xb8b2a6
-        : 0x5c3c24
-      : HAIR_TONES[seededPick(seed, 2, HAIR_TONES.length)];
-  const eyeHex = EYE_TONES[seededPick(seed, 3, EYE_TONES.length)];
+        : HAIR_PALETTE[npcAppearance.hairColorIdx].hex
+      : HAIR_PALETTE[npcAppearance.hairColorIdx].hex;
+  const eyeHex = EYE_PALETTE[npcAppearance.eyeColorIdx].hex;
+  const altEyeHex = EYE_PALETTE[(npcAppearance.eyeColorIdx + 5) % EYE_PALETTE.length].hex;
   const accentHex = VILLAGER_ACCENTS[seededPick(seed, 4, VILLAGER_ACCENTS.length)];
   const isTraveler =
     kind === 'merchant' ||
@@ -465,9 +743,9 @@ export function buildHumanoidRig(spec: HumanoidSpec): HumanoidRig {
     kind === 'scholar' ||
     kind === 'wayfarer';
 
-  // Rich procedural facial & style traits
-  const hairStyle = seededPick(seed, 5, 6); // 0=short, 1=long_back, 2=twin_braids, 3=top_bun, 4=curly, 5=side_swept
+  // Facial hair harmonizes cleanly with hairstyles (avoiding bearded pigtails)
   const facialHairRoll = seededPick(seed, 6, 10);
+  const longHairStyles = new Set([3, 4, 5, 11, 12, 13, 18, 19, 27]);
   const facialHair: 'none' | 'mustache' | 'beard' =
     kind === 'blacksmith' || kind === 'mayor'
       ? 'beard'
@@ -475,23 +753,17 @@ export function buildHumanoidRig(spec: HumanoidSpec): HumanoidRig {
         ? facialHairRoll < 6
           ? 'beard'
           : 'mustache'
-        : hairStyle === 1 || hairStyle === 2 || hairStyle === 3
+        : longHairStyles.has(npcAppearance.hairStyle)
           ? 'none'
           : facialHairRoll < 2
             ? 'beard'
             : facialHairRoll === 2
               ? 'mustache'
               : 'none';
-  const hasGlasses =
-    kind === 'scholar' ||
-    (kind === 'priest' && seededPick(seed, 7, 2) === 0) ||
-    ((kind === 'villager' || kind === 'mayor' || kind === 'innkeeper') &&
-      seededPick(seed, 7, 7) === 0);
-  const hasRosyCheeks = seededPick(seed, 8, 3) === 0 && facialHair === 'none';
 
   // Villager outfit & hat diversity so every resident feels like a unique individual!
   const villagerOutfit = seededPick(seed, 9, 6); // 0=vest, 1=striped, 2=scarf, 3=apron_dress, 4=capelet, 5=suspenders
-  const villagerHatStyle = seededPick(seed, 10, 10); // 0..3=no hat (40%), 4..5=beret, 6=beanie, 7=sun_hat, 8=flat_cap, 9=flower_ribbon
+  const villagerHatStyle = seededPick(seed, 10, 10); // 0..5=hatless (60% showcase 30 hairstyles!), 6=beret, 7=beanie, 8=sun_hat, 9=flower_ribbon
   const isSkirtSilhouette =
     kind === 'villager' && (villagerOutfit === 3 || (villagerOutfit === 4 && seededPick(seed, 11, 2) === 0));
 
@@ -503,7 +775,7 @@ export function buildHumanoidRig(spec: HumanoidSpec): HumanoidRig {
     5: hexToPal(0x4b2f1b, 0.03),   // leather boots / belt / pack
     6: hexToPal(0x6e4729, 0.03),   // warm leather strap / wood handle
     7: hexToPal(skinHex, 0.015),
-    8: hexToPal(shadeHex(skinHex, 0.9), 0.015), // blush / nose / ears
+    8: hexToPal(shadeHex(skinHex, 0.89), 0.015), // blush / nose / ears
     9: hexToPal(hairHex, 0.03),
     10: hexToPal(eyeHex, 0.01),    // varied eye color
     11: hexToPal(0xffffff, 0.0),   // eye highlight / white chef toque / collar
@@ -520,152 +792,160 @@ export function buildHumanoidRig(spec: HumanoidSpec): HumanoidRig {
     22: hexToPal(accentHex, 0.025), // individual scarf / vest / stripe / ribbon accent
     23: hexToPal(0xdf8d84, 0.015), // warm rosy cheek / blossom flower
     24: hexToPal(0xf5efe2, 0.02),  // crisp linen shirt / cream stripes
+    25: hexToPal(shadeHex(hairHex, 1.18), 0.025), // sunlit hair highlight
+    26: hexToPal(altEyeHex, 0.01),                // heterochromia second eye
+    27: hexToPal(0x282d36, 0.02),                 // dark eyewear / eyepatch frame
+    28: hexToPal(shadeHex(skinHex, 0.93), 0.015), // subtle nose highlight
   };
 
   const group = new THREE.Group();
 
-  // Natural per-NPC stature variation (so townsfolk aren't identical clones!)
+  // Natural per-NPC stature variation centered on the 1.985m player height
   const heightScale =
-    kind === 'guard' || kind === 'blacksmith'
-      ? 1.0 + seededPick(seed, 12, 7) * 0.012
-      : 0.9 + seededPick(seed, 12, 16) * 0.011;
+    kind === 'guard' || kind === 'escort' || kind === 'blacksmith'
+      ? 1.01 + seededPick(seed, 12, 7) * 0.008
+      : 0.965 + seededPick(seed, 12, 13) * 0.006;
   const widthScale =
-    kind === 'blacksmith' || kind === 'baker'
-      ? 1.02 + seededPick(seed, 13, 5) * 0.012
-      : 0.94 + seededPick(seed, 13, 11) * 0.011;
+    kind === 'blacksmith' || kind === 'guard' || kind === 'escort'
+      ? 1.02 + seededPick(seed, 13, 6) * 0.009
+      : kind === 'baker'
+        ? 1.02 + seededPick(seed, 13, 5) * 0.01
+        : 0.965 + seededPick(seed, 13, 11) * 0.007;
   group.scale.set(widthScale, heightScale, widthScale);
 
-  // --- 1. Sculpted Legs (pivot y = 0.5625m = 9*MV) ---
+  // --- 1. Sculpted Legs (10 voxels = 0.625m, matching player hip height!) ---
   const buildLeg = (s: number): THREE.Mesh => {
-    const v = new VoxelVolume(4, 9, 4, MV);
+    const v = new VoxelVolume(4, 10, 4, MV);
     // Boots / shoes
     v.fillBox(0, 0, 0, 3, 2, 3, kind === 'guard' || kind === 'escort' ? 16 : 5);
     v.fillBox(0, 2, 0, 3, 2, 3, kind === 'guard' || kind === 'escort' ? 15 : 6);
     // Pants or skirt lower hem
-    v.fillBox(0, 3, 0, 3, 8, 3, isSkirtSilhouette ? 1 : 4);
+    v.fillBox(0, 3, 0, 3, 9, 3, isSkirtSilhouette ? 1 : 4);
     if (isSkirtSilhouette) {
       v.fillBox(0, 3, 0, 3, 3, 3, 22); // embroidered hem
     }
-    return compileVolumeMesh(v, P, -2 * MV, -9 * MV, -2 * MV, { seed: s });
+    return compileVolumeMesh(v, P, -2 * MV, -10 * MV, -2 * MV, { seed: s });
   };
 
   const leftLeg = new THREE.Group();
-  leftLeg.position.set(-0.14, 9 * MV, 0);
+  leftLeg.position.set(-0.155, 10 * MV, 0);
   leftLeg.add(buildLeg(seed + 1));
 
   const rightLeg = new THREE.Group();
-  rightLeg.position.set(0.14, 9 * MV, 0);
+  rightLeg.position.set(0.155, 10 * MV, 0);
   rightLeg.add(buildLeg(seed + 2));
   group.add(leftLeg, rightLeg);
 
-  // --- 2. Sculpted Role & Villager Torso (y = 9*MV .. 19*MV -> 0.5625 .. 1.1875m) ---
-  // Grid: 10 wide × 12 tall × 11 deep (body sits in z = 4..9; back cloak/pack in z = 0..3)
-  const tv = new VoxelVolume(10, 12, 11, MV);
-  // Base tunic (x = 0..9, y = 1..10, z = 4..9)
-  tv.fillBox(0, 1, 4, 9, 10, 9, 1);
+  // --- 2. Sculpted Role & Villager Torso (y = 10*MV..21*MV = 0.625..1.3125m + neck to 1.375m) ---
+  // Grid: 10 wide × 13 tall × 11 deep (body sits in z = 4..9; back cloak/pack in z = 0..3)
+  const tv = new VoxelVolume(10, 13, 11, MV);
+  // Base tunic (x = 0..9, y = 1..11, z = 4..9)
+  tv.fillBox(0, 1, 4, 9, 11, 9, 1);
   // Subtle lower tunic hem
   tv.fillBox(0, 1, 4, 9, 1, 9, 2);
   // Belt + brass buckle
   tv.fillBox(0, 2, 4, 9, 3, 9, 5);
   tv.fillBox(4, 2, 9, 5, 3, 9, 19);
+  // Sculpted neck column joining shoulders cleanly into head chin at y = 1.36m
+  tv.fillBox(3, 12, 5, 6, 12, 8, 7);
   // Neck collar opening
-  tv.fillBox(3, 10, 9, 6, 10, 9, 24);
+  tv.fillBox(3, 11, 9, 6, 11, 9, 24);
 
   if (kind === 'baker') {
-    tv.fillBox(1, 0, 9, 8, 8, 10, 17);
-    tv.fillBox(2, 8, 9, 2, 10, 10, 17);
-    tv.fillBox(7, 8, 9, 7, 10, 10, 17);
+    tv.fillBox(1, 0, 9, 8, 9, 10, 17);
+    tv.fillBox(2, 9, 9, 2, 11, 10, 17);
+    tv.fillBox(7, 9, 9, 7, 11, 10, 17);
   } else if (kind === 'blacksmith') {
-    tv.fillBox(1, 0, 9, 8, 9, 10, 5);
-    tv.fillBox(2, 9, 9, 7, 10, 10, 6);
+    tv.fillBox(1, 0, 9, 8, 10, 10, 5);
+    tv.fillBox(2, 10, 9, 7, 11, 10, 6);
     tv.fillBox(0, 2, 4, 9, 3, 10, 5);
     tv.set(2, 3, 10, 15);
   } else if (kind === 'mayor') {
-    tv.fillBox(0, 9, 3, 9, 11, 10, 13);
-    tv.fillBox(4, 1, 9, 5, 10, 10, 14);
-    tv.fillBox(3, 9, 10, 6, 9, 10, 19);
+    tv.fillBox(0, 10, 3, 9, 12, 10, 13);
+    tv.fillBox(4, 1, 9, 5, 11, 10, 14);
+    tv.fillBox(3, 10, 10, 6, 10, 10, 19);
   } else if (kind === 'guard' || kind === 'escort') {
-    tv.fillBox(0, 5, 4, 9, 10, 9, 15);
-    tv.fillBox(0, 9, 4, 1, 11, 9, 15);
-    tv.fillBox(8, 9, 4, 9, 11, 9, 15);
-    tv.fillBox(2, 0, 4, 7, 8, 10, 12);
-    tv.fillBox(4, 5, 10, 5, 7, 10, 13);
+    tv.fillBox(0, 5, 4, 9, 11, 9, 15);
+    tv.fillBox(0, 10, 4, 1, 12, 9, 15);
+    tv.fillBox(8, 10, 4, 9, 12, 9, 15);
+    tv.fillBox(2, 0, 4, 7, 9, 10, 12);
+    tv.fillBox(4, 5, 10, 5, 8, 10, 13);
     tv.fillBox(0, 3, 4, 9, 4, 10, 5);
     tv.fillBox(4, 3, 10, 5, 4, 10, 19);
   } else if (kind === 'farmer') {
-    tv.fillBox(1, 0, 4, 8, 7, 10, 4);
-    tv.fillBox(2, 7, 9, 2, 10, 10, 4);
-    tv.fillBox(7, 7, 9, 7, 10, 10, 4);
-    tv.set(2, 7, 10, 19);
-    tv.set(7, 7, 10, 19);
+    tv.fillBox(1, 0, 4, 8, 8, 10, 4);
+    tv.fillBox(2, 8, 9, 2, 11, 10, 4);
+    tv.fillBox(7, 8, 9, 7, 11, 10, 4);
+    tv.set(2, 8, 10, 19);
+    tv.set(7, 8, 10, 19);
   } else if (kind === 'carpenter') {
-    tv.fillBox(1, 0, 9, 8, 8, 10, 6);
+    tv.fillBox(1, 0, 9, 8, 9, 10, 6);
     tv.fillBox(2, 3, 10, 7, 5, 10, 5);
   } else if (kind === 'fishmonger') {
-    tv.fillBox(1, 0, 9, 8, 8, 10, 20);
-    tv.fillBox(2, 8, 9, 7, 9, 10, 19);
+    tv.fillBox(1, 0, 9, 8, 9, 10, 20);
+    tv.fillBox(2, 9, 9, 7, 10, 10, 19);
   } else if (kind === 'priest') {
-    tv.fillBox(0, 0, 4, 9, 10, 9, 1);
-    tv.fillBox(3, 10, 4, 6, 11, 10, 11);
-    tv.fillBox(4, 0, 9, 5, 9, 10, 19);
+    tv.fillBox(0, 0, 4, 9, 11, 9, 1);
+    tv.fillBox(3, 11, 4, 6, 12, 10, 11);
+    tv.fillBox(4, 0, 9, 5, 10, 10, 19);
   } else if (kind === 'innkeeper') {
-    tv.fillBox(1, 0, 9, 8, 7, 10, 24);
-    tv.fillBox(0, 4, 4, 9, 10, 9, 2);
-    tv.fillBox(3, 7, 9, 6, 10, 9, 24);
+    tv.fillBox(1, 0, 9, 8, 8, 10, 24);
+    tv.fillBox(0, 4, 4, 9, 11, 9, 2);
+    tv.fillBox(3, 8, 9, 6, 11, 9, 24);
   } else if (kind === 'villager') {
     // 6 distinct everyday outfits so villagers feel lively and genuinely unique!
     if (villagerOutfit === 0) {
       // Crisp linen shirt beneath a buttoned woolen vest
-      tv.fillBox(0, 2, 4, 9, 10, 9, 24);
-      tv.fillBox(0, 3, 4, 3, 10, 10, 1);
-      tv.fillBox(6, 3, 4, 9, 10, 10, 1);
-      tv.fillBox(0, 3, 4, 9, 10, 5, 1);
+      tv.fillBox(0, 2, 4, 9, 11, 9, 24);
+      tv.fillBox(0, 3, 4, 3, 11, 10, 1);
+      tv.fillBox(6, 3, 4, 9, 11, 10, 1);
+      tv.fillBox(0, 3, 4, 9, 11, 5, 1);
       tv.set(3, 4, 10, 19);
       tv.set(3, 6, 10, 19);
-      tv.set(3, 8, 10, 19);
+      tv.set(3, 9, 10, 19);
     } else if (villagerOutfit === 1) {
       // Cozy horizontal striped countryside sweater
       tv.fillBox(0, 4, 4, 9, 5, 9, 24);
       tv.fillBox(0, 7, 4, 9, 8, 9, 22);
-      tv.fillBox(0, 10, 4, 9, 10, 9, 24);
+      tv.fillBox(0, 10, 4, 9, 11, 9, 24);
     } else if (villagerOutfit === 2) {
       // Cozy wrapped knit neck scarf with trailing front end
-      tv.fillBox(1, 9, 4, 8, 11, 10, 22);
-      tv.fillBox(6, 5, 10, 7, 9, 10, 22);
+      tv.fillBox(1, 10, 4, 8, 12, 10, 22);
+      tv.fillBox(6, 5, 10, 7, 10, 10, 22);
       tv.set(6, 4, 10, 24);
       tv.set(7, 4, 10, 24);
     } else if (villagerOutfit === 3) {
       // Embroidered tunic dress + patterned front apron
-      tv.fillBox(0, 0, 4, 9, 10, 9, 1);
-      tv.fillBox(2, 0, 9, 7, 7, 10, 24);
+      tv.fillBox(0, 0, 4, 9, 11, 9, 1);
+      tv.fillBox(2, 0, 9, 7, 8, 10, 24);
       tv.fillBox(2, 1, 10, 7, 1, 10, 22);
-      tv.fillBox(3, 9, 9, 6, 10, 10, 24);
+      tv.fillBox(3, 10, 9, 6, 11, 10, 24);
     } else if (villagerOutfit === 4) {
       // Cozy buttoned shoulder shawl / short capelet
-      tv.fillBox(0, 8, 3, 9, 11, 10, 22);
-      tv.fillBox(1, 4, 3, 8, 8, 3, 22);
-      tv.fillBox(4, 9, 10, 5, 9, 10, 19); // brass brooch
+      tv.fillBox(0, 9, 3, 9, 12, 10, 22);
+      tv.fillBox(1, 4, 3, 8, 9, 3, 22);
+      tv.fillBox(4, 10, 10, 5, 10, 10, 19); // brass brooch
     } else {
       // Rustic shirt + leather suspenders + woven pocket
-      tv.fillBox(0, 2, 4, 9, 10, 9, 1);
-      tv.fillBox(2, 3, 10, 2, 10, 10, 6);
-      tv.fillBox(7, 3, 10, 7, 10, 10, 6);
+      tv.fillBox(0, 2, 4, 9, 11, 9, 1);
+      tv.fillBox(2, 3, 10, 2, 11, 10, 6);
+      tv.fillBox(7, 3, 10, 7, 11, 10, 6);
       tv.set(2, 3, 10, 19);
       tv.set(7, 3, 10, 19);
-      tv.fillBox(6, 5, 10, 8, 6, 10, 2);
+      tv.fillBox(6, 5, 10, 8, 7, 10, 2);
     }
   }
 
   // Traveling road party cloak + adventurer backpack + rolled bedroll!
   if (isTraveler) {
-    tv.fillBox(0, 1, 3, 9, 10, 3, 17);
-    tv.fillBox(1, 0, 2, 8, 8, 3, 17);
-    tv.fillBox(0, 10, 4, 9, 11, 9, 17);
+    tv.fillBox(0, 1, 3, 9, 11, 3, 17);
+    tv.fillBox(1, 0, 2, 8, 9, 3, 17);
+    tv.fillBox(0, 11, 4, 9, 12, 9, 17);
     if (kind !== 'escort') {
-      tv.fillBox(2, 3, 0, 7, 8, 2, 5);
-      tv.fillBox(2, 6, 0, 7, 8, 0, 6);
-      tv.fillBox(4, 5, 0, 5, 5, 0, 19);
-      tv.fillBox(1, 9, 0, 8, 10, 2, 20);
+      tv.fillBox(2, 3, 0, 7, 9, 2, 5);
+      tv.fillBox(2, 7, 0, 7, 9, 0, 6);
+      tv.fillBox(4, 5, 0, 5, 6, 0, 19);
+      tv.fillBox(1, 10, 0, 8, 11, 2, 20);
     }
     if (kind === 'merchant') {
       for (let i = 0; i < 6; i++) {
@@ -675,35 +955,35 @@ export function buildHumanoidRig(spec: HumanoidSpec): HumanoidRig {
     }
   }
 
-  const torsoMesh = compileVolumeMesh(tv, P, -5 * MV, 8 * MV, -7 * MV, { seed: seed + 3 });
+  const torsoMesh = compileVolumeMesh(tv, P, -5 * MV, 9 * MV, -7 * MV, { seed: seed + 3 });
   group.add(torsoMesh);
 
-  // --- 3. Sculpted Arms + Role Handheld Props (pivot at y = 18*MV = 1.125m) ---
+  // --- 3. Sculpted Arms + Role Handheld Props (10-voxel arm matching player shoulder y = 1.22m) ---
   const buildArm = (isRight: boolean): THREE.Mesh => {
     const v = new VoxelVolume(4, 16, 16, MV);
     const armClothId = kind === 'villager' && villagerOutfit === 0 ? 24 : 3;
-    v.fillBox(0, 8, 4, 3, 13, 7, armClothId);
+    v.fillBox(0, 7, 4, 3, 13, 7, armClothId);
     if (kind === 'villager' && villagerOutfit === 1) {
       v.fillBox(0, 10, 4, 3, 10, 7, 24);
     }
-    v.fillBox(0, 7, 4, 3, 7, 7, kind === 'guard' || kind === 'escort' ? 15 : 6);
-    v.fillBox(0, 5, 4, 3, 6, 7, 7);
+    v.fillBox(0, 6, 4, 3, 6, 7, kind === 'guard' || kind === 'escort' ? 15 : 6);
+    v.fillBox(0, 4, 4, 3, 5, 7, 7);
 
     if (isRight) {
       if (kind === 'baker') {
-        v.fillBox(0, 4, 7, 3, 6, 11, 20);
-        v.fillBox(1, 6, 8, 2, 6, 10, 6);
+        v.fillBox(0, 3, 7, 3, 5, 11, 20);
+        v.fillBox(1, 5, 8, 2, 5, 10, 6);
       } else if (kind === 'blacksmith') {
-        v.fillBox(1, 4, 6, 2, 5, 11, 6);
-        v.fillBox(0, 3, 11, 3, 6, 13, 16);
-        v.fillBox(0, 4, 11, 3, 5, 13, 15);
+        v.fillBox(1, 3, 6, 2, 4, 11, 6);
+        v.fillBox(0, 2, 11, 3, 5, 13, 16);
+        v.fillBox(0, 3, 11, 3, 4, 13, 15);
       } else if (kind === 'carpenter') {
-        v.fillBox(1, 4, 6, 2, 5, 10, 6);
-        v.fillBox(0, 3, 10, 3, 6, 12, 20);
+        v.fillBox(1, 3, 6, 2, 4, 10, 6);
+        v.fillBox(0, 2, 10, 3, 5, 12, 20);
       } else if (kind === 'fishmonger') {
-        v.fillBox(1, 3, 7, 2, 5, 11, 21);
-        v.fillBox(1, 2, 11, 2, 6, 12, 15);
-        v.set(1, 5, 8, 10);
+        v.fillBox(1, 2, 7, 2, 4, 11, 21);
+        v.fillBox(1, 1, 11, 2, 5, 12, 15);
+        v.set(1, 4, 8, 10);
       } else if (kind === 'guard' || kind === 'escort') {
         v.fillBox(1, 0, 8, 2, 13, 9, 6);
         v.fillBox(1, 13, 8, 2, 15, 9, 15);
@@ -725,175 +1005,138 @@ export function buildHumanoidRig(spec: HumanoidSpec): HumanoidRig {
   };
 
   const leftArm = new THREE.Group();
-  leftArm.position.set(-0.37, 18 * MV, 0);
+  leftArm.position.set(-0.39, 1.22, 0);
   leftArm.add(buildArm(false));
 
   const lantern = buildVoxelLantern();
-  lantern.group.position.set(0, -0.5, 0.1);
+  lantern.group.position.set(0, -0.56, 0.1);
   lantern.group.visible = Boolean(spec.carryLantern);
   leftArm.add(lantern.group);
 
   const rightArm = new THREE.Group();
-  rightArm.position.set(0.37, 18 * MV, 0);
+  rightArm.position.set(0.39, 1.22, 0);
   rightArm.add(buildArm(true));
   group.add(leftArm, rightArm);
 
-  // --- 4. Sculpted Expressive Head + Hairstyles + Facial Details + Headwear ---
-  const hv = new VoxelVolume(14, 15, 14, MV);
-  // Head skin cube
-  hv.fillBox(3, 0, 3, 10, 7, 10, 7);
-  // Ears
-  hv.fillBox(2, 2, 6, 2, 4, 7, 8);
-  hv.fillBox(11, 2, 6, 11, 4, 7, 8);
-  // Eyes with sparkle + nose tint
-  hv.fillBox(4, 3, 10, 5, 4, 10, 10);
-  hv.fillBox(8, 3, 10, 9, 4, 10, 10);
-  hv.set(4, 4, 10, 11);
-  hv.set(8, 4, 10, 11);
-  hv.fillBox(6, 2, 10, 7, 2, 10, 8);
-  if (hasRosyCheeks) {
-    hv.set(3, 2, 10, 23);
-    hv.set(10, 2, 10, 23);
-  }
-  if (hasGlasses) {
-    // Tiny brass-rimmed spectacles across bridge of nose!
-    hv.fillBox(3, 3, 11, 5, 3, 11, 19);
-    hv.fillBox(8, 3, 11, 10, 3, 11, 19);
-    hv.fillBox(6, 4, 11, 7, 4, 11, 19);
-    hv.set(3, 4, 11, 19);
-    hv.set(10, 4, 11, 19);
-  }
+  // --- 4. Sculpted Expressive 16×16×16 Head (30 heads × 30 hairstyles × 30 eyes × 30 noses!) ---
+  const hv = new VoxelVolume(16, 16, 16, MV);
+  const wearsClosedHat =
+    kind === 'baker' ||
+    kind === 'mayor' ||
+    kind === 'guard' ||
+    kind === 'escort' ||
+    kind === 'farmer' ||
+    kind === 'carpenter' ||
+    kind === 'fishmonger' ||
+    kind === 'merchant' ||
+    kind === 'wayfarer' ||
+    kind === 'explorer' ||
+    kind === 'scout' ||
+    kind === 'scholar' ||
+    (kind === 'villager' && villagerHatStyle >= 6 && villagerHatStyle <= 8);
 
-  // Distinct sculpted hairstyles!
-  hv.fillBox(3, 7, 3, 10, 8, 10, 9); // base scalp
-  hv.fillBox(3, 2, 2, 10, 7, 3, 9);  // back hair
-  hv.fillBox(2, 4, 3, 2, 7, 6, 9);   // sideburns
-  hv.fillBox(11, 4, 3, 11, 7, 6, 9);
-  hv.fillBox(4, 5, 10, 5, 5, 10, 9); // eyebrows
-  hv.fillBox(8, 5, 10, 9, 5, 10, 9);
-
-  if (hairStyle === 1) {
-    // Long flowing hair down back & framing cheeks
-    hv.fillBox(2, 0, 2, 11, 6, 4, 9);
-    hv.fillBox(2, 1, 5, 2, 6, 8, 9);
-    hv.fillBox(11, 1, 5, 11, 6, 8, 9);
-    hv.fillBox(3, 6, 10, 10, 8, 11, 9);
-  } else if (hairStyle === 2) {
-    // Twin braids / pigtails tied with colorful ribbons!
-    hv.fillBox(1, 0, 4, 2, 5, 5, 9);
-    hv.fillBox(11, 0, 4, 12, 5, 5, 9);
-    hv.set(1, 2, 5, 22);
-    hv.set(12, 2, 5, 22);
-    hv.fillBox(3, 6, 10, 10, 7, 11, 9);
-  } else if (hairStyle === 3) {
-    // Cozy high top-bun + swept bangs
-    hv.fillBox(5, 9, 4, 8, 11, 7, 9);
-    hv.fillBox(5, 9, 4, 8, 9, 7, 22); // hair tie
-    hv.fillBox(3, 6, 10, 10, 7, 11, 9);
-  } else if (hairStyle === 4) {
-    // Voluminous curly hair crown
-    hv.fillBox(2, 7, 2, 11, 9, 10, 9);
-    hv.fillBox(3, 10, 3, 10, 10, 9, 9);
-    hv.fillBox(2, 5, 10, 11, 7, 11, 9);
-  } else if (hairStyle === 5) {
-    // Side-parted swept bangs
-    hv.fillBox(3, 6, 10, 8, 8, 11, 9);
-    hv.fillBox(3, 5, 10, 5, 6, 11, 9);
-  }
-
-  if (facialHair === 'beard') {
-    hv.fillBox(3, 0, 9, 10, 1, 11, 9);
-    hv.fillBox(4, 0, 11, 9, 0, 11, 9);
-    hv.fillBox(5, 2, 11, 8, 2, 11, 9);
-  } else if (facialHair === 'mustache') {
-    hv.fillBox(4, 1, 11, 9, 2, 11, 9);
-  }
-
-  // Role-specific & varied villager headwear!
-  if (kind === 'baker') {
-    hv.fillBox(3, 7, 3, 10, 8, 10, 11);
-    hv.fillBox(2, 9, 2, 11, 12, 11, 11);
-    hv.fillBox(3, 13, 3, 10, 13, 10, 11);
-  } else if (kind === 'blacksmith') {
-    hv.fillBox(2, 6, 2, 11, 7, 11, 18);
-    hv.fillBox(6, 5, 1, 7, 6, 2, 18);
-  } else if (kind === 'mayor') {
-    hv.fillBox(1, 7, 1, 12, 7, 12, 12);
-    hv.fillBox(3, 8, 3, 10, 10, 10, 12);
-    hv.fillBox(3, 8, 10, 10, 8, 10, 14);
-    hv.fillBox(10, 9, 5, 11, 13, 6, 13);
-    hv.set(11, 14, 5, 14);
-  } else if (kind === 'guard' || kind === 'escort') {
-    hv.fillBox(2, 6, 2, 11, 9, 11, 15);
-    hv.fillBox(3, 10, 3, 10, 10, 10, 15);
-    hv.fillBox(2, 3, 3, 2, 6, 8, 16);
-    hv.fillBox(11, 3, 3, 11, 6, 8, 16);
-    hv.fillBox(6, 3, 11, 7, 6, 11, 15);
-    hv.fillBox(6, 10, 2, 7, 13, 9, 13);
-    hv.fillBox(6, 8, 1, 7, 11, 2, 12);
-  } else if (kind === 'farmer') {
-    hv.fillBox(0, 7, 0, 13, 7, 13, 20);
-    hv.fillBox(3, 8, 3, 10, 10, 10, 20);
-    hv.fillBox(3, 8, 3, 10, 8, 10, 18);
-  } else if (kind === 'carpenter') {
-    hv.fillBox(2, 7, 2, 11, 9, 11, 18);
-    hv.fillBox(3, 7, 11, 10, 7, 12, 6);
-  } else if (kind === 'fishmonger') {
-    hv.fillBox(2, 7, 2, 11, 8, 11, 18);
-    hv.fillBox(3, 9, 3, 10, 10, 10, 18);
-    hv.fillBox(5, 11, 5, 8, 11, 8, 11);
-  } else if (kind === 'merchant' || kind === 'wayfarer' || kind === 'explorer') {
-    hv.fillBox(1, 7, 1, 12, 7, 12, 18);
-    hv.fillBox(3, 8, 3, 10, 10, 10, 18);
-    hv.fillBox(3, 8, 3, 10, 8, 10, 5);
-    hv.fillBox(10, 9, 6, 11, 12, 7, 13);
-  } else if (kind === 'scout') {
-    hv.fillBox(2, 6, 2, 11, 9, 11, 17);
-    hv.fillBox(2, 2, 2, 11, 7, 4, 17);
-    hv.fillBox(2, 3, 4, 2, 7, 9, 17);
-    hv.fillBox(11, 3, 4, 11, 7, 9, 17);
-    hv.fillBox(3, 8, 11, 10, 8, 11, 17);
-  } else if (kind === 'scholar') {
-    hv.fillBox(2, 7, 2, 11, 10, 11, 18);
-    hv.fillBox(1, 10, 1, 12, 10, 12, 18);
-    hv.fillBox(11, 7, 7, 12, 9, 8, 19);
-  } else if (kind === 'innkeeper') {
-    hv.fillBox(2, 6, 3, 11, 7, 10, 17);
-    hv.fillBox(3, 8, 3, 10, 9, 10, 9);
-  } else if (kind === 'villager') {
-    if (villagerHatStyle === 4 || villagerHatStyle === 5) {
-      // Cozy tilted artist / village beret
-      hv.fillBox(2, 8, 2, 11, 9, 11, 18);
-      hv.fillBox(3, 10, 3, 11, 10, 10, 18);
-      hv.set(7, 11, 6, 22);
-    } else if (villagerHatStyle === 6) {
-      // Ribbed knit beanie with pom-pom
-      hv.fillBox(2, 7, 2, 11, 8, 11, 22);
-      hv.fillBox(3, 9, 3, 10, 10, 10, 18);
-      hv.fillBox(5, 11, 5, 8, 11, 8, 24);
-    } else if (villagerHatStyle === 7) {
-      // Wide woven sun hat with ribbon
-      hv.fillBox(1, 7, 1, 12, 7, 12, 20);
-      hv.fillBox(3, 8, 3, 10, 9, 10, 20);
-      hv.fillBox(3, 8, 3, 10, 8, 10, 22);
-    } else if (villagerHatStyle === 8) {
-      // Classic wool flat cap
-      hv.fillBox(2, 7, 2, 11, 9, 11, 18);
-      hv.fillBox(3, 7, 11, 10, 7, 12, 5);
-    } else if (villagerHatStyle === 9) {
-      // Cozy headband with tucked meadow blossom!
-      hv.fillBox(2, 7, 3, 11, 7, 10, 22);
-      hv.fillBox(9, 7, 9, 10, 8, 10, 23);
-      hv.set(10, 8, 10, 20);
+  sculptCharacterHead(
+    hv,
+    npcAppearance,
+    {
+      skin: 7,
+      skinShade: 8,
+      skinNose: 28,
+      hair: 9,
+      hairHighlight: 25,
+      eye: 10,
+      eyeHighlight: 11,
+      eyeAlt: 26,
+      blush: 23,
+      accent: 22,
+      brass: 19,
+      darkFrame: 27,
+      cream: 24,
+    },
+    {
+      hasHatCoveringTop: wearsClosedHat,
+      facialHair,
     }
-    // villagerHatStyle 0..3 => hatless! Shows off sculpted hairstyle cleanly!
-  } else {
-    hv.fillBox(3, 7, 10, 10, 8, 10, 9);
+  );
+
+  // Role-specific & varied villager headwear positioned cleanly on 16×16×16 skull (x=4..11, y=8..15, z=4..11)
+  if (kind === 'baker') {
+    hv.fillBox(4, 9, 4, 11, 10, 11, 11);
+    hv.fillBox(3, 11, 3, 12, 13, 12, 11);
+    hv.fillBox(4, 14, 4, 11, 14, 11, 11);
+  } else if (kind === 'blacksmith') {
+    hv.fillBox(3, 8, 3, 12, 9, 12, 18);
+    hv.fillBox(7, 6, 2, 8, 8, 3, 18);
+  } else if (kind === 'mayor') {
+    hv.fillBox(2, 9, 2, 13, 9, 13, 12);
+    hv.fillBox(4, 10, 4, 11, 12, 11, 12);
+    hv.fillBox(4, 10, 11, 11, 10, 11, 14);
+    hv.fillBox(11, 11, 6, 12, 14, 7, 13);
+    hv.set(12, 15, 6, 14);
+  } else if (kind === 'guard' || kind === 'escort') {
+    hv.fillBox(3, 8, 3, 12, 11, 12, 15);
+    hv.fillBox(4, 12, 4, 11, 12, 11, 15);
+    hv.fillBox(3, 4, 4, 3, 8, 9, 16);
+    hv.fillBox(12, 4, 4, 12, 8, 9, 16);
+    hv.fillBox(7, 5, 12, 8, 8, 12, 15);
+    hv.fillBox(7, 12, 3, 8, 15, 10, 13);
+    hv.fillBox(7, 10, 2, 8, 13, 3, 12);
+  } else if (kind === 'farmer') {
+    hv.fillBox(1, 9, 1, 14, 9, 14, 20);
+    hv.fillBox(4, 10, 4, 11, 12, 11, 20);
+    hv.fillBox(4, 10, 4, 11, 10, 11, 18);
+  } else if (kind === 'carpenter') {
+    hv.fillBox(3, 9, 3, 12, 11, 12, 18);
+    hv.fillBox(4, 9, 12, 11, 9, 13, 6);
+  } else if (kind === 'fishmonger') {
+    hv.fillBox(3, 9, 3, 12, 10, 12, 18);
+    hv.fillBox(4, 11, 4, 11, 12, 11, 18);
+    hv.fillBox(6, 13, 6, 9, 13, 9, 11);
+  } else if (kind === 'merchant' || kind === 'wayfarer' || kind === 'explorer') {
+    hv.fillBox(2, 9, 2, 13, 9, 13, 18);
+    hv.fillBox(4, 10, 4, 11, 12, 11, 18);
+    hv.fillBox(4, 10, 4, 11, 10, 11, 5);
+    hv.fillBox(11, 11, 7, 12, 14, 8, 13);
+  } else if (kind === 'scout') {
+    hv.fillBox(3, 8, 3, 12, 11, 12, 17);
+    hv.fillBox(3, 3, 3, 12, 8, 5, 17);
+    hv.fillBox(3, 4, 5, 3, 8, 10, 17);
+    hv.fillBox(12, 4, 5, 12, 8, 10, 17);
+    hv.fillBox(4, 10, 12, 11, 10, 12, 17);
+  } else if (kind === 'scholar') {
+    hv.fillBox(3, 9, 3, 12, 12, 12, 18);
+    hv.fillBox(2, 12, 2, 13, 12, 13, 18);
+    hv.fillBox(12, 9, 8, 13, 11, 9, 19);
+  } else if (kind === 'innkeeper') {
+    hv.fillBox(3, 8, 4, 12, 9, 11, 17);
+  } else if (kind === 'villager') {
+    if (villagerHatStyle === 6) {
+      // Cozy tilted artist / village beret
+      hv.fillBox(3, 10, 3, 12, 11, 12, 18);
+      hv.fillBox(4, 12, 4, 12, 12, 11, 18);
+      hv.set(8, 13, 7, 22);
+    } else if (villagerHatStyle === 7) {
+      // Ribbed knit beanie with pom-pom
+      hv.fillBox(3, 9, 3, 12, 10, 12, 22);
+      hv.fillBox(4, 11, 4, 11, 12, 11, 18);
+      hv.fillBox(6, 13, 6, 9, 13, 9, 24);
+    } else if (villagerHatStyle === 8) {
+      // Wide woven sun hat with ribbon
+      hv.fillBox(2, 9, 2, 13, 9, 13, 20);
+      hv.fillBox(4, 10, 4, 11, 11, 11, 20);
+      hv.fillBox(4, 10, 4, 11, 10, 11, 22);
+    } else if (villagerHatStyle === 9) {
+      // Cozy headband with tucked meadow blossom (keeps hairstyle visible!)
+      hv.fillBox(3, 9, 4, 12, 9, 11, 22);
+      hv.fillBox(10, 9, 10, 11, 10, 11, 23);
+      hv.set(11, 10, 11, 20);
+    }
+    // villagerHatStyle 0..5 => hatless! Shows off all 30 sculpted hairstyles cleanly!
   }
 
   const head = new THREE.Group();
-  head.position.set(0, 19 * MV, 0);
-  head.add(compileVolumeMesh(hv, P, -7 * MV, 0, -7 * MV, { seed: seed + 7 }));
+  head.position.set(0, 1.36, 0);
+  head.add(compileVolumeMesh(hv, P, -8 * MV, -1 * MV, -8 * MV, { seed: seed + 7 }));
   group.add(head);
 
   return {
@@ -1587,6 +1830,510 @@ export function buildWolfRig(seed: number): {
   return { group, legs, tail };
 }
 
+/** Desert Dromedary Camel (0.0625m) with curved hump, swooping neck & optional woven saddle cloth */
+export function buildCamelRig(seed: number): {
+  group: THREE.Group;
+  legs: THREE.Group[];
+  tail: THREE.Group;
+} {
+  const hasSaddle = seededPick(seed, 43, 3) === 0;
+  const coatHex = seededPick(seed, 59, 2) === 0 ? 0xd9b37c : 0xc79b63;
+  const P: Record<number, CustomPaletteEntry> = {
+    1: hexToPal(coatHex, 0.03),                   // warm golden-sand coat
+    2: hexToPal(shadeHex(coatHex, 0.84), 0.025),  // shaded hump crown & chest wool
+    3: hexToPal(0xf0dfc0, 0.02),                  // pale underbelly & muzzle
+    4: hexToPal(0x4a3828, 0.02),                  // hooves, tail tuft & eyelashes
+    5: hexToPal(0x1b1d24, 0.01),                  // dark expressive eyes
+    6: hexToPal(0xb8352e, 0.025),                 // woven crimson desert rug
+    7: hexToPal(0x2899a8, 0.025),                 // turquoise desert rug stripe
+    8: hexToPal(0xe5bd4c, 0.02),                  // golden tassels
+  };
+
+  const group = new THREE.Group();
+  const bv = new VoxelVolume(12, 24, 28, MV);
+  // Sturdy barrel torso (y = 0..8, z = 3..20)
+  bv.fillBox(2, 1, 3, 9, 8, 20, 1);
+  bv.fillBox(3, 0, 5, 8, 1, 18, 3); // pale underbelly
+  // Prominent curved dromedary hump (y = 9..13, z = 7..16)
+  bv.fillBox(3, 9, 7, 8, 11, 16, 1);
+  bv.fillBox(4, 12, 9, 7, 13, 14, 2);
+
+  if (hasSaddle) {
+    // Festive Arabic caravan blanket draped across the hump flanks!
+    bv.fillBox(1, 4, 7, 10, 9, 16, 6);
+    bv.fillBox(1, 5, 8, 10, 6, 15, 7);
+    bv.fillBox(1, 3, 7, 10, 3, 16, 8);
+  }
+
+  // Swooping U-curved camel neck (drops slightly forward then rises high!)
+  bv.fillBox(4, 3, 20, 7, 9, 23, 1);
+  bv.fillBox(4, 9, 21, 7, 17, 24, 1);
+  bv.fillBox(5, 5, 23, 6, 12, 24, 2); // shaggy throat wool
+
+  // Proud narrow desert camel head & nose
+  bv.fillBox(4, 16, 21, 7, 20, 26, 1);
+  bv.fillBox(4, 16, 26, 7, 18, 27, 3); // soft desert muzzle
+  bv.set(5, 17, 27, 4); // nostrils
+  bv.set(6, 17, 27, 4);
+  bv.set(4, 19, 24, 5); // eyes
+  bv.set(7, 19, 24, 5);
+  // Small rounded camel ears
+  bv.set(3, 20, 22, 2);
+  bv.set(8, 20, 22, 2);
+
+  group.add(compileVolumeMesh(bv, P, -6 * MV, 14 * MV, -12 * MV, { seed }));
+
+  const tail = new THREE.Group();
+  tail.position.set(0, 19 * MV, -9 * MV);
+  const tv = new VoxelVolume(2, 8, 2, MV);
+  tv.fillBox(0, 2, 0, 1, 7, 1, 1);
+  tv.fillBox(0, 0, 0, 1, 2, 1, 4);
+  tail.add(compileVolumeMesh(tv, P, -1 * MV, -7 * MV, -1 * MV, { seed: seed + 11 }));
+  group.add(tail);
+
+  const legs: THREE.Group[] = [];
+  const legOffsets: [number, number][] = [
+    [-0.22, 0.42],
+    [0.22, 0.42],
+    [-0.22, -0.44],
+    [0.22, -0.44],
+  ];
+  for (let i = 0; i < legOffsets.length; i++) {
+    const [lx, lz] = legOffsets[i];
+    const pivot = new THREE.Group();
+    pivot.position.set(lx, 14.5 * MV, lz);
+    const lv = new VoxelVolume(3, 15, 3, MV);
+    lv.fillBox(0, 0, 0, 2, 1, 2, 4); // wide sand pads
+    lv.fillBox(0, 2, 0, 2, 14, 2, 1);
+    pivot.add(compileVolumeMesh(lv, P, -1.5 * MV, -14.5 * MV, -1.5 * MV, { seed: seed + i + 21 }));
+    group.add(pivot);
+    legs.push(pivot);
+  }
+
+  return { group, legs, tail };
+}
+
+/** Desert Fennec Fox (0.0625m) — petite cream-sand fox with huge signature radar ears! */
+export function buildFennecFoxRig(seed: number): {
+  group: THREE.Group;
+  legs: THREE.Group[];
+  tail: THREE.Group;
+} {
+  const P: Record<number, CustomPaletteEntry> = {
+    1: hexToPal(0xeed7b0, 0.025), // warm cream-sand fur
+    2: hexToPal(0xfaf2e1, 0.02),  // snow-cream belly & cheeks
+    3: hexToPal(0xd6a678, 0.025), // dusty-rose inner ear & sandy back
+    4: hexToPal(0x26201c, 0.015), // dark nose & tail tip
+    5: hexToPal(0x161820, 0.01),  // bright dark eyes
+  };
+
+  const group = new THREE.Group();
+  const bv = new VoxelVolume(10, 12, 14, MV);
+  // Compact body (x=3..6, y=1..4, z=1..8)
+  bv.fillBox(3, 1, 1, 6, 4, 8, 1);
+  bv.fillBox(4, 0, 2, 5, 1, 7, 2);
+  bv.fillBox(4, 4, 2, 5, 4, 7, 3);
+  // Delicate pointed fox head (x=3..6, y=2..6, z=8..11)
+  bv.fillBox(3, 2, 8, 6, 6, 11, 1);
+  bv.fillBox(4, 2, 11, 5, 4, 13, 2); // slim snout
+  bv.set(4, 3, 13, 4); // tiny black nose
+  bv.set(5, 3, 13, 4);
+  bv.set(3, 4, 10, 5); // expressive dark eyes
+  bv.set(6, 4, 10, 5);
+  // Huge iconic oversized flared fennec ears!
+  bv.fillBox(1, 6, 8, 3, 10, 9, 1);
+  bv.fillBox(6, 6, 8, 8, 10, 9, 1);
+  bv.fillBox(0, 8, 8, 1, 11, 9, 1);
+  bv.fillBox(8, 8, 8, 9, 11, 9, 1);
+  bv.fillBox(2, 7, 9, 2, 9, 9, 3); // warm inner ear
+  bv.fillBox(7, 7, 9, 7, 9, 9, 3);
+
+  group.add(compileVolumeMesh(bv, P, -5 * MV, 4.5 * MV, -5 * MV, { seed }));
+
+  // Big fluffy desert-sand tail with dark tip
+  const tail = new THREE.Group();
+  tail.position.set(0, 7 * MV, -4.5 * MV);
+  const tv = new VoxelVolume(4, 4, 8, MV);
+  tv.fillBox(1, 1, 4, 2, 2, 7, 1);
+  tv.fillBox(0, 0, 1, 3, 3, 5, 1);
+  tv.fillBox(1, 1, 0, 2, 2, 1, 4);
+  tail.add(compileVolumeMesh(tv, P, -2 * MV, -2 * MV, -7.5 * MV, { seed: seed + 7 }));
+  group.add(tail);
+
+  const legs: THREE.Group[] = [];
+  const legOffsets: [number, number][] = [
+    [-0.1, 0.16],
+    [0.1, 0.16],
+    [-0.1, -0.2],
+    [0.1, -0.2],
+  ];
+  for (let i = 0; i < legOffsets.length; i++) {
+    const [lx, lz] = legOffsets[i];
+    const pivot = new THREE.Group();
+    pivot.position.set(lx, 5 * MV, lz);
+    const lv = new VoxelVolume(2, 5, 2, MV);
+    lv.fillBox(0, 0, 0, 1, 4, 1, 1);
+    lv.fillBox(0, 0, 0, 1, 0, 1, 2);
+    pivot.add(compileVolumeMesh(lv, P, -1 * MV, -5 * MV, -1 * MV, { seed: seed + i + 31 }));
+    group.add(pivot);
+    legs.push(pivot);
+  }
+
+  return { group, legs, tail };
+}
+
+/** Tropical Jungle Tiger / Midnight Black Panther (0.0625m) with stripes & prowling tail */
+export function buildTigerRig(seed: number): {
+  group: THREE.Group;
+  legs: THREE.Group[];
+  tail: THREE.Group;
+} {
+  const isPanther = seededPick(seed, 67, 4) === 0;
+  const P: Record<number, CustomPaletteEntry> = {
+    1: hexToPal(isPanther ? 0x202229 : 0xe68429, 0.025), // tiger orange or panther midnight
+    2: hexToPal(isPanther ? 0x121318 : 0x1b1a1c, 0.02),  // bold black tiger stripes
+    3: hexToPal(isPanther ? 0x2e313b : 0xf7efe0, 0.02),  // white ruff, chest & muzzle
+    4: hexToPal(isPanther ? 0x3e4250 : 0xd46a6a, 0.015), // pink/dark feline nose
+    5: hexToPal(0xf0c83c, 0.01),                         // piercing golden-emerald eyes
+  };
+
+  const group = new THREE.Group();
+  const bv = new VoxelVolume(10, 12, 22, MV);
+  // Muscular prowling feline body (x=2..7, y=1..7, z=1..15)
+  bv.fillBox(2, 1, 1, 7, 7, 15, 1);
+  bv.fillBox(3, 0, 3, 6, 1, 14, 3); // pale chest & belly
+  // Crisp vertical tiger stripes along flanks & back!
+  for (const sz of [3, 6, 9, 12]) {
+    bv.fillBox(2, 3, sz, 7, 7, sz, 2);
+  }
+  // Broad feline head & cheek ruffs (z=14..19)
+  bv.fillBox(1, 3, 14, 8, 9, 18, 1);
+  bv.fillBox(1, 3, 15, 8, 5, 17, 3); // fluffy cheek ruffs
+  bv.fillBox(3, 3, 18, 6, 6, 20, 3); // broad muzzle
+  bv.fillBox(4, 4, 20, 5, 5, 20, 4); // nose
+  bv.fillBox(3, 8, 16, 6, 9, 17, 2); // forehead stripes
+  // Rounded feline ears
+  bv.fillBox(2, 9, 15, 3, 10, 16, 2);
+  bv.fillBox(6, 9, 15, 7, 10, 16, 2);
+  // Glowing amber eyes
+  bv.set(2, 6, 18, 5);
+  bv.set(7, 6, 18, 5);
+
+  group.add(compileVolumeMesh(bv, P, -5 * MV, 7.5 * MV, -9 * MV, { seed }));
+
+  // Long sweeping striped feline tail
+  const tail = new THREE.Group();
+  tail.position.set(0, 12 * MV, -8 * MV);
+  const tv = new VoxelVolume(2, 3, 11, MV);
+  for (let tz = 0; tz < 11; tz++) {
+    tv.fillBox(0, tz < 3 ? 1 : 0, tz, 1, tz < 3 ? 2 : 1, tz, tz % 3 === 0 ? 2 : 1);
+  }
+  tail.add(compileVolumeMesh(tv, P, -1 * MV, -1.5 * MV, -10.5 * MV, { seed: seed + 13 }));
+  group.add(tail);
+
+  const legs: THREE.Group[] = [];
+  const legOffsets: [number, number][] = [
+    [-0.19, 0.34],
+    [0.19, 0.34],
+    [-0.19, -0.38],
+    [0.19, -0.38],
+  ];
+  for (let i = 0; i < legOffsets.length; i++) {
+    const [lx, lz] = legOffsets[i];
+    const pivot = new THREE.Group();
+    pivot.position.set(lx, 8 * MV, lz);
+    const lv = new VoxelVolume(3, 8, 3, MV);
+    lv.fillBox(0, 0, 0, 2, 1, 2, 3); // soft paws
+    lv.fillBox(0, 2, 0, 2, 7, 2, 1);
+    lv.fillBox(0, 4, 0, 2, 4, 2, 2); // leg stripe
+    pivot.add(compileVolumeMesh(lv, P, -1.5 * MV, -8 * MV, -1.5 * MV, { seed: seed + i + 45 }));
+    group.add(pivot);
+    legs.push(pivot);
+  }
+
+  return { group, legs, tail };
+}
+
+/** Tropical Jungle Scarlet/Cobalt Macaw Parrot (0.0625m) — wings returned in `legs` for lively flapping! */
+export function buildParrotRig(seed: number): {
+  group: THREE.Group;
+  legs: THREE.Group[];
+  tail: THREE.Group;
+} {
+  const variant = seededPick(seed, 83, 3);
+  const bodyHex = variant === 0 ? 0xe0322b : variant === 1 ? 0x1e88e5 : 0x2eb85c;
+  const wingHex = variant === 0 ? 0xf5c836 : variant === 1 ? 0xffc107 : 0xe53935;
+  const tipHex = variant === 0 ? 0x1e66d0 : variant === 1 ? 0x1565c0 : 0x1d88d8;
+  const P: Record<number, CustomPaletteEntry> = {
+    1: hexToPal(bodyHex, 0.025), // vivid plumage body
+    2: hexToPal(wingHex, 0.025), // gold/scarlet upper wings
+    3: hexToPal(tipHex, 0.025),  // cobalt flight feathers
+    4: hexToPal(0xfaf6ec, 0.015), // white macaw cheek patch
+    5: hexToPal(0x282624, 0.015), // curved hooked beak & claws
+    6: hexToPal(0x111318, 0.01),  // bright eye
+  };
+
+  const group = new THREE.Group();
+  const bv = new VoxelVolume(6, 10, 10, MV);
+  // Plump chest & head
+  bv.fillBox(1, 2, 2, 4, 7, 7, 1);
+  bv.fillBox(1, 6, 4, 4, 9, 8, 1); // crown & head
+  bv.fillBox(1, 7, 5, 4, 8, 7, 4); // macaw cheek patch
+  bv.set(1, 8, 6, 6); // eyes
+  bv.set(4, 8, 6, 6);
+  // Hooked tropical macaw beak
+  bv.fillBox(2, 6, 8, 3, 8, 9, 5);
+  bv.fillBox(2, 5, 9, 3, 6, 9, 5);
+  // Tiny perched talons
+  bv.fillBox(1, 0, 4, 1, 1, 5, 5);
+  bv.fillBox(4, 0, 4, 4, 1, 5, 5);
+
+  group.add(compileVolumeMesh(bv, P, -3 * MV, 0, -4 * MV, { seed }));
+
+  // Long streaming scarlet-and-cobalt tail feathers
+  const tail = new THREE.Group();
+  tail.position.set(0, 3 * MV, -2 * MV);
+  const tv = new VoxelVolume(3, 2, 9, MV);
+  tv.fillBox(0, 0, 4, 2, 1, 8, 1);
+  tv.fillBox(1, 0, 0, 1, 1, 4, 3);
+  tail.add(compileVolumeMesh(tv, P, -1.5 * MV, -1 * MV, -8.5 * MV, { seed: seed + 17 }));
+  group.add(tail);
+
+  // Articulated flapping wings (stored in legs[0..1] for livingWorld wing-flap animation!)
+  const legs: THREE.Group[] = [];
+  for (const side of [-1, 1]) {
+    const wing = new THREE.Group();
+    wing.position.set(side * 2.2 * MV, 5 * MV, 0);
+    const wv = new VoxelVolume(8, 2, 5, MV);
+    wv.fillBox(0, 0, 1, 3, 1, 4, 2);
+    wv.fillBox(4, 0, 0, 7, 1, 3, 3);
+    const ox = side === 1 ? 0 : -8 * MV;
+    wing.add(compileVolumeMesh(wv, P, ox, -1 * MV, -2.5 * MV, { seed: seed + (side > 0 ? 51 : 52) }));
+    group.add(wing);
+    legs.push(wing);
+  }
+
+  return { group, legs, tail };
+}
+
+/** Agile Jungle Capuchin / Macaque Monkey (0.0625m) with curled upright tail */
+export function buildMonkeyRig(seed: number): {
+  group: THREE.Group;
+  legs: THREE.Group[];
+  tail: THREE.Group;
+} {
+  const darkCoat = seededPick(seed, 79, 2) === 0 ? 0x6b4528 : 0x8c5c34;
+  const P: Record<number, CustomPaletteEntry> = {
+    1: hexToPal(darkCoat, 0.03),  // warm brown fur
+    2: hexToPal(0xe2be96, 0.02),  // tan face, ears & belly
+    3: hexToPal(0x3a2414, 0.02),  // dark crown cap & paws
+    4: hexToPal(0x16181f, 0.01),  // curious bright eyes
+  };
+
+  const group = new THREE.Group();
+  const bv = new VoxelVolume(8, 13, 12, MV);
+  // Agile sloped monkey torso
+  bv.fillBox(2, 1, 2, 5, 6, 8, 1);
+  bv.fillBox(3, 1, 5, 4, 5, 8, 2); // tan belly
+  // Expressive round head & flared ears
+  bv.fillBox(2, 6, 5, 5, 11, 10, 1);
+  bv.fillBox(2, 10, 6, 5, 11, 9, 3); // cap
+  bv.fillBox(2, 7, 9, 5, 9, 10, 2);  // tan face mask
+  bv.fillBox(3, 7, 10, 4, 8, 11, 2); // muzzle
+  bv.set(2, 9, 10, 4); // eyes
+  bv.set(5, 9, 10, 4);
+  // Side ears
+  bv.fillBox(1, 8, 7, 1, 9, 8, 2);
+  bv.fillBox(6, 8, 7, 6, 9, 8, 2);
+
+  group.add(compileVolumeMesh(bv, P, -4 * MV, 5 * MV, -5 * MV, { seed }));
+
+  // Playful curled upright monkey tail!
+  const tail = new THREE.Group();
+  tail.position.set(0, 8 * MV, -3 * MV);
+  const tv = new VoxelVolume(2, 10, 6, MV);
+  tv.fillBox(0, 0, 3, 1, 1, 5, 1);
+  tv.fillBox(0, 1, 2, 1, 7, 3, 1);
+  tv.fillBox(0, 7, 0, 1, 9, 2, 1);
+  tv.fillBox(0, 6, 0, 1, 7, 0, 3);
+  tail.add(compileVolumeMesh(tv, P, -1 * MV, -1 * MV, -5.5 * MV, { seed: seed + 19 }));
+  group.add(tail);
+
+  const legs: THREE.Group[] = [];
+  const legOffsets: [number, number][] = [
+    [-0.14, 0.16],
+    [0.14, 0.16],
+    [-0.14, -0.18],
+    [0.14, -0.18],
+  ];
+  for (let i = 0; i < legOffsets.length; i++) {
+    const [lx, lz] = legOffsets[i];
+    const pivot = new THREE.Group();
+    pivot.position.set(lx, 5.5 * MV, lz);
+    const lv = new VoxelVolume(2, 6, 2, MV);
+    lv.fillBox(0, 0, 0, 1, 1, 1, 3);
+    lv.fillBox(0, 2, 0, 1, 5, 1, 1);
+    pivot.add(compileVolumeMesh(lv, P, -1 * MV, -5.5 * MV, -1 * MV, { seed: seed + i + 55 }));
+    group.add(pivot);
+    legs.push(pivot);
+  }
+
+  return { group, legs, tail };
+}
+
+/** Frozen Tundra Sámi Reindeer (0.0625m) with sweeping palmate antlers & optional Sámi woven collar! */
+export function buildReindeerRig(seed: number): {
+  group: THREE.Group;
+  legs: THREE.Group[];
+  tail: THREE.Group;
+} {
+  const isWhite = seededPick(seed, 37, 4) === 0;
+  const hasSamiCollar = seededPick(seed, 61, 3) === 0;
+  const P: Record<number, CustomPaletteEntry> = {
+    1: hexToPal(isWhite ? 0xe8edf2 : 0x8f7c6b, 0.03), // winter tundra coat
+    2: hexToPal(isWhite ? 0xd2dce6 : 0x69594b, 0.025), // shaded saddle & flanks
+    3: hexToPal(0xf4f7fa, 0.02),                      // thick snowy chest mane & rump
+    4: hexToPal(0xc7b194, 0.025),                     // sweeping bone antlers
+    5: hexToPal(0x23201e, 0.015),                     // hooves & nose
+    6: hexToPal(0x1c4a9c, 0.025),                     // Sámi cobalt blue woven collar
+    7: hexToPal(0xc8322b, 0.025),                     // Sámi crimson accent
+    8: hexToPal(0xe8bd42, 0.02),                      // Sámi gold braid / bell
+  };
+
+  const group = new THREE.Group();
+  const bv = new VoxelVolume(14, 24, 24, MV);
+  // Sturdy barrel torso (x=4..9, y=1..8, z=2..15)
+  bv.fillBox(4, 1, 2, 9, 8, 15, 1);
+  bv.fillBox(5, 7, 3, 8, 8, 14, 2);
+  bv.fillBox(5, 0, 4, 8, 1, 14, 3);
+  // Thick snowy winter neck ruff
+  bv.fillBox(4, 5, 14, 9, 13, 18, 3);
+  bv.fillBox(5, 8, 14, 8, 13, 17, 1);
+
+  if (hasSamiCollar) {
+    // Festive Sámi Gákti woven collar band + tiny brass bell under throat!
+    bv.fillBox(4, 9, 14, 9, 10, 18, 6);
+    bv.fillBox(4, 10, 15, 9, 10, 17, 7);
+    bv.fillBox(6, 7, 18, 7, 8, 19, 8);
+  }
+
+  // Reindeer head & broad snowy snout
+  bv.fillBox(5, 11, 16, 8, 15, 20, 1);
+  bv.fillBox(5, 11, 20, 8, 13, 23, 3);
+  bv.fillBox(6, 12, 23, 7, 13, 23, 5); // nose
+  bv.set(5, 14, 19, 5); // eyes
+  bv.set(8, 14, 19, 5);
+  // Ears
+  bv.set(4, 15, 17, 2);
+  bv.set(9, 15, 17, 2);
+
+  // Sweeping wide palmate caribou/reindeer antlers!
+  for (const side of [-1, 1]) {
+    const xBase = side === -1 ? 5 : 8;
+    const xMid = side === -1 ? 3 : 10;
+    const xTip = side === -1 ? 1 : 12;
+    bv.fillBox(xBase, 16, 17, xBase, 18, 18, 4);
+    bv.fillBox(Math.min(xBase, xMid), 18, 16, Math.max(xBase, xMid), 19, 17, 4);
+    bv.fillBox(xMid, 19, 15, xMid, 22, 16, 4);
+    bv.fillBox(Math.min(xMid, xTip), 21, 15, Math.max(xMid, xTip), 22, 16, 4);
+    bv.fillBox(xTip, 22, 15, xTip, 23, 17, 4);
+    // Forward brow tine!
+    bv.fillBox(xBase, 17, 19, xBase, 18, 21, 4);
+  }
+
+  group.add(compileVolumeMesh(bv, P, -7 * MV, 10 * MV, -10 * MV, { seed }));
+
+  const tail = new THREE.Group();
+  tail.position.set(0, 15 * MV, -8.5 * MV);
+  const tv = new VoxelVolume(2, 3, 3, MV);
+  tv.fillBox(0, 0, 0, 1, 2, 2, 3);
+  tail.add(compileVolumeMesh(tv, P, -1 * MV, -1.5 * MV, -2.5 * MV, { seed: seed + 14 }));
+  group.add(tail);
+
+  const legs: THREE.Group[] = [];
+  const legOffsets: [number, number][] = [
+    [-0.17, 0.3],
+    [0.17, 0.3],
+    [-0.17, -0.34],
+    [0.17, -0.34],
+  ];
+  for (let i = 0; i < legOffsets.length; i++) {
+    const [lx, lz] = legOffsets[i];
+    const pivot = new THREE.Group();
+    pivot.position.set(lx, 10.5 * MV, lz);
+    const lv = new VoxelVolume(2, 11, 2, MV);
+    lv.fillBox(0, 0, 0, 1, 1, 1, 5);
+    lv.fillBox(0, 2, 0, 1, 10, 1, 1);
+    pivot.add(compileVolumeMesh(lv, P, -1 * MV, -10.5 * MV, -1 * MV, { seed: seed + i + 62 }));
+    group.add(pivot);
+    legs.push(pivot);
+  }
+
+  return { group, legs, tail };
+}
+
+/** Majestic Arctic Polar Bear (0.0625m) with heavy snowy shoulders & rounded ears */
+export function buildPolarBearRig(seed: number): {
+  group: THREE.Group;
+  legs: THREE.Group[];
+  tail: THREE.Group;
+} {
+  const P: Record<number, CustomPaletteEntry> = {
+    1: hexToPal(0xf4f7fa, 0.025), // snowy arctic white fur
+    2: hexToPal(0xdde6ef, 0.025), // ice-blue shaded underfur
+    3: hexToPal(0x1f232b, 0.015), // dark nose, eyes & claws
+  };
+
+  const group = new THREE.Group();
+  const bv = new VoxelVolume(14, 15, 24, MV);
+  // Broad muscular polar bear body (x=2..11, y=1..11, z=1..17)
+  bv.fillBox(2, 1, 1, 11, 10, 17, 1);
+  bv.fillBox(3, 10, 3, 10, 12, 14, 1); // heavy shoulder hump
+  bv.fillBox(3, 0, 3, 10, 1, 16, 2);   // shaded belly
+  // Long sloped arctic bear neck & head (z=16..23)
+  bv.fillBox(3, 4, 16, 10, 11, 20, 1);
+  bv.fillBox(4, 4, 20, 9, 8, 23, 1);   // snout
+  bv.fillBox(5, 5, 23, 8, 7, 23, 3);   // dark nose
+  bv.set(4, 9, 20, 3);                 // eyes
+  bv.set(9, 9, 20, 3);
+  // Rounded white ears
+  bv.fillBox(3, 11, 17, 4, 12, 18, 1);
+  bv.fillBox(9, 11, 17, 10, 12, 18, 1);
+  bv.set(4, 11, 18, 2);
+  bv.set(9, 11, 18, 2);
+
+  group.add(compileVolumeMesh(bv, P, -7 * MV, 7.5 * MV, -10 * MV, { seed }));
+
+  const tail = new THREE.Group();
+  tail.position.set(0, 13 * MV, -9 * MV);
+  const tv = new VoxelVolume(3, 3, 3, MV);
+  tv.fillBox(0, 0, 0, 2, 2, 2, 1);
+  tail.add(compileVolumeMesh(tv, P, -1.5 * MV, -1.5 * MV, -2.5 * MV, { seed: seed + 22 }));
+  group.add(tail);
+
+  const legs: THREE.Group[] = [];
+  const legOffsets: [number, number][] = [
+    [-0.26, 0.36],
+    [0.26, 0.36],
+    [-0.26, -0.4],
+    [0.26, -0.4],
+  ];
+  for (let i = 0; i < legOffsets.length; i++) {
+    const [lx, lz] = legOffsets[i];
+    const pivot = new THREE.Group();
+    pivot.position.set(lx, 8 * MV, lz);
+    const lv = new VoxelVolume(4, 8, 4, MV);
+    lv.fillBox(0, 0, 0, 3, 1, 3, 2); // broad snow paws
+    lv.fillBox(1, 0, 3, 2, 0, 3, 3); // dark claws
+    lv.fillBox(0, 2, 0, 3, 7, 3, 1);
+    pivot.add(compileVolumeMesh(lv, P, -2 * MV, -8 * MV, -2 * MV, { seed: seed + i + 70 }));
+    group.add(pivot);
+    legs.push(pivot);
+  }
+
+  return { group, legs, tail };
+}
+
 // ============================================================================
 // 4. TRAVELING CARAVAN PACK DONKEY (0.0625m sculpted donkey + saddle + crates)
 // ============================================================================
@@ -1813,14 +2560,20 @@ export function buildVoxelBoatMeshes(stripeHex: number): VoxelBoatParts {
     seed: 131,
   });
 
-  // Warm animated bow lantern glow core
+  // Warm animated bow lantern glow core (100% micro-voxel!)
   const lanternMat = new THREE.MeshStandardMaterial({
     color: 0xffe4a0,
     emissive: 0xffa838,
     emissiveIntensity: 0.4,
     roughness: 0.35,
+    vertexColors: true,
   });
-  const lanternGlow = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.24, 0.2), lanternMat);
+  const lgv = new VoxelVolume(3, 4, 3, MV);
+  lgv.fillBox(0, 0, 0, 2, 3, 2, 1);
+  const lanternGlow = compileVolumeMesh(lgv, { 1: hexToPal(0xffe4a0, 0.35, 1) }, -1.5 * MV, -2 * MV, -1.5 * MV, {
+    material: lanternMat,
+    seed: 132,
+  });
   lanternGlow.position.set(0, 0.9, 1.94);
 
   // --- 2. Hinged Sculpted Voxel Oars (fine 0.0625m scale for crisp blades!) ---

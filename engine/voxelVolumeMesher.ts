@@ -6,6 +6,8 @@ import {
   VOXEL_PALETTE,
 } from '../constants';
 import { VoxelId } from '../types';
+import { srgbToLinear } from './colorUtils';
+import { GrowableMeshBuffer } from './meshScratch';
 import { hash3D } from './noise';
 
 export type CustomPaletteEntry = [number, number, number, number, number]; // [r, g, b, jitter, isEmissive]
@@ -61,7 +63,7 @@ const FACES: FaceDef[] = [
       [[1, -1, 0], [0, -1, 1]],
       [[-1, -1, 0], [0, -1, 1]],
     ],
-    shade: 0.44,
+    shade: 0.68,
   },
   // +X (East)
   {
@@ -78,7 +80,7 @@ const FACES: FaceDef[] = [
       [[1, 1, 0], [1, 0, -1]],
       [[1, 1, 0], [1, 0, 1]],
     ],
-    shade: 0.86,
+    shade: 0.92,
   },
   // -X (West)
   {
@@ -95,7 +97,7 @@ const FACES: FaceDef[] = [
       [[-1, 1, 0], [-1, 0, 1]],
       [[-1, 1, 0], [-1, 0, -1]],
     ],
-    shade: 0.78,
+    shade: 0.87,
   },
   // +Z (South)
   {
@@ -112,7 +114,7 @@ const FACES: FaceDef[] = [
       [[1, 0, 1], [0, 1, 1]],
       [[-1, 0, 1], [0, 1, 1]],
     ],
-    shade: 0.92,
+    shade: 0.95,
   },
   // -Z (North)
   {
@@ -129,16 +131,11 @@ const FACES: FaceDef[] = [
       [[-1, 0, -1], [0, 1, -1]],
       [[1, 0, -1], [0, 1, -1]],
     ],
-    shade: 0.72,
+    shade: 0.84,
   },
 ];
 
-const AO_CURVE = [1.0, 0.85, 0.70, 0.56];
-
-function srgbToLinear(c: number): number {
-  const clamped = c < 0 ? 0 : c > 1 ? 1 : c;
-  return clamped <= 0.04045 ? clamped / 12.92 : Math.pow((clamped + 0.055) / 1.055, 2.4);
-}
+const AO_CURVE = [1.0, 0.91, 0.81, 0.70];
 
 /**
  * Compact scale-agnostic integer voxel grid usable for:
@@ -253,6 +250,18 @@ export class VoxelVolume {
   }
 
   /**
+   * Returns the exact VoxelId at world coordinates (wx, wy, wz) within this volume, or VoxelId.AIR.
+   */
+  public getVoxelAtWorld(wx: number, wy: number, wz: number): number {
+    const inv = 1 / this.voxelSize;
+    const lx = Math.floor((wx - this.originX) * inv);
+    const ly = Math.floor((wy - this.originY) * inv);
+    const lz = Math.floor((wz - this.originZ) * inv);
+    if (!this.inBounds(lx, ly, lz)) return VoxelId.AIR;
+    return this.voxels[this.idx(lx, ly, lz)];
+  }
+
+  /**
    * Returns highest solid floor top Y in world coordinates at (wx, wz) within this volume, or null.
    */
   public getTopSolidYAtWorld(wx: number, wz: number, maxWorldY: number): number | null {
@@ -269,29 +278,6 @@ export class VoxelVolume {
     }
     return null;
   }
-}
-
-interface MeshStream {
-  pos: number[];
-  norm: number[];
-  col: number[];
-  idx: number[];
-}
-
-function createStream(): MeshStream {
-  return { pos: [], norm: [], col: [], idx: [] };
-}
-
-function streamToGeometry(s: MeshStream): THREE.BufferGeometry | null {
-  if (s.pos.length === 0) return null;
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(s.pos, 3));
-  geo.setAttribute('normal', new THREE.Float32BufferAttribute(s.norm, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(s.col, 3));
-  geo.setIndex(s.idx);
-  geo.computeBoundingBox();
-  geo.computeBoundingSphere();
-  return geo;
 }
 
 export interface AppendVolumeOptions {
@@ -316,8 +302,8 @@ export interface AppendVolumeOptions {
  * (opaque + emissive) with hidden-face culling, smooth 4-corner AO, and unified PBR vertex colors.
  */
 export class VoxelMeshAccumulator {
-  private readonly opaque = createStream();
-  private readonly emissive = createStream();
+  private readonly opaque = new GrowableMeshBuffer(4096, 6144);
+  private readonly emissive = new GrowableMeshBuffer(512, 768);
 
   public appendVolume(vol: VoxelVolume, opts: AppendVolumeOptions = {}): void {
     const sx = vol.sizeX;
@@ -333,192 +319,188 @@ export class VoxelMeshAccumulator {
     const baseX = opts.worldX ?? vol.originX;
     const baseY = opts.worldY ?? vol.originY;
     const baseZ = opts.worldZ ?? vol.originZ;
-
-    // Rotation around local grid bounds so rotated prefabs remain centered around their footprint
-    const rotSizeX = rot === 1 || rot === 3 ? sz : sx;
-    const rotSizeZ = rot === 1 || rot === 3 ? sx : sz;
-
-    const mapCoord = (x: number, z: number): [number, number] => {
-      if (rot === 0) return [x, z];
-      if (rot === 1) return [sz - 1 - z, x];
-      if (rot === 2) return [sx - 1 - x, sz - 1 - z];
-      return [z, sx - 1 - x];
-    };
-
-    const mapCorner = (cx: number, cz: number): [number, number] => {
-      if (rot === 0) return [cx, cz];
-      if (rot === 1) return [sz - cz, cx];
-      if (rot === 2) return [sx - cx, sz - cz];
-      return [cz, sx - cx];
-    };
-
-    const mapNormal = (nx: number, nz: number): [number, number] => {
-      if (rot === 0) return [nx, nz];
-      if (rot === 1) return [-nz, nx];
-      if (rot === 2) return [-nx, -nz];
-      return [nz, -nx];
-    };
+    const hashBaseX = Math.round(baseX * 2);
+    const hashBaseZ = Math.round(baseZ * 2);
+    const voxArr = vol.voxels;
+    const tintArr = vol.tints;
+    const strideY = sx * sz;
 
     const isOpaqueLocal = (x: number, y: number, z: number): boolean => {
-      if (!vol.inBounds(x, y, z)) return false;
-      return vol.voxels[vol.idx(x, y, z)] !== 0;
+      if (x < 0 || x >= sx || y < 0 || y >= sy || z < 0 || z >= sz) return false;
+      return voxArr[x + z * sx + y * strideY] !== 0;
     };
-
-    const resolveColor = (
-      id: number,
-      tint: number,
-      x: number,
-      y: number,
-      z: number
-    ): [number, number, number, boolean] => {
-      let r = 0.7;
-      let g = 0.7;
-      let b = 0.7;
-      let jitter = 0.03;
-      let emissive = false;
-
-      if (customPal && customPal[id]) {
-        const entry = customPal[id];
-        r = entry[0];
-        g = entry[1];
-        b = entry[2];
-        jitter = entry[3];
-        emissive = entry[4] > 0.5;
-      } else {
-        const entry = VOXEL_PALETTE[id as VoxelId];
-        if (entry) {
-          r = entry[0];
-          g = entry[1];
-          b = entry[2];
-          jitter = entry[3];
-          emissive = isVoxelEmissive(id);
-        }
-      }
-
-      // Apply Kingdom heraldic colors to cloth, banners, awnings, quilts & carpets
-      const palIdx = tint > 0 ? tint - 1 : defaultKingdomIdx;
-      if (palIdx !== undefined && palIdx >= 0) {
-        const kp = HERALDRY_PALETTES[palIdx % HERALDRY_PALETTES.length];
-        if (
-          id === VoxelId.BANNER_PRIMARY ||
-          id === VoxelId.AWNING_STRIPE ||
-          id === VoxelId.BED_QUILT ||
-          id === VoxelId.CARPET_RED
-        ) {
-          r = kp.primaryRgb[0];
-          g = kp.primaryRgb[1];
-          b = kp.primaryRgb[2];
-        } else if (id === VoxelId.BANNER_SECONDARY || id === VoxelId.CARPET_BLUE) {
-          r = kp.secondaryRgb[0];
-          g = kp.secondaryRgb[1];
-          b = kp.secondaryRgb[2];
-        } else if (isVoxelKingdomCloth(id)) {
-          r = kp.primaryRgb[0];
-          g = kp.primaryRgb[1];
-          b = kp.primaryRgb[2];
-        }
-      }
-
-      const j = (hash3D(x + Math.round(baseX * 2), y, z + Math.round(baseZ * 2), seed) - 0.5) * 2 * jitter;
-      return [
-        Math.min(1, Math.max(0, r + j)),
-        Math.min(1, Math.max(0, g + j)),
-        Math.min(1, Math.max(0, b + j)),
-        emissive,
-      ];
-    };
-
-    // Offset so rotated volumes stay aligned at their local origin
-    const offX = baseX - (rotSizeX - sx) * 0.5 * vs * 0;
-    const offZ = baseZ - (rotSizeZ - sz) * 0.5 * vs * 0;
 
     for (let y = 0; y < sy; y++) {
+      const yOff = y * strideY;
       for (let z = 0; z < sz; z++) {
+        const zOff = yOff + z * sx;
         for (let x = 0; x < sx; x++) {
-          const i = vol.idx(x, y, z);
-          const id = vol.voxels[i];
+          const i = zOff + x;
+          const id = voxArr[i];
           if (id === 0) continue;
 
-          const tint = vol.tints[i];
-          const [sr, sg, sb, isEm] = resolveColor(id, tint, x, y, z);
+          const tint = tintArr[i];
+
+          let r = 0.7;
+          let g = 0.7;
+          let b = 0.7;
+          let jitter = 0.03;
+          let isEm = false;
+
+          if (customPal && customPal[id]) {
+            const entry = customPal[id];
+            r = entry[0];
+            g = entry[1];
+            b = entry[2];
+            jitter = entry[3];
+            isEm = entry[4] > 0.5;
+          } else {
+            const entry = VOXEL_PALETTE[id as VoxelId];
+            if (entry) {
+              r = entry[0];
+              g = entry[1];
+              b = entry[2];
+              jitter = entry[3];
+              isEm = isVoxelEmissive(id);
+            }
+          }
+
+          // Apply Kingdom heraldic colors to cloth, banners, awnings, quilts & carpets
+          const palIdx = tint > 0 ? tint - 1 : defaultKingdomIdx;
+          if (palIdx !== undefined && palIdx >= 0) {
+            const kp = HERALDRY_PALETTES[palIdx % HERALDRY_PALETTES.length];
+            if (
+              id === VoxelId.BANNER_PRIMARY ||
+              id === VoxelId.AWNING_STRIPE ||
+              id === VoxelId.BED_QUILT ||
+              id === VoxelId.CARPET_RED
+            ) {
+              r = kp.primaryRgb[0];
+              g = kp.primaryRgb[1];
+              b = kp.primaryRgb[2];
+            } else if (id === VoxelId.BANNER_SECONDARY || id === VoxelId.CARPET_BLUE) {
+              r = kp.secondaryRgb[0];
+              g = kp.secondaryRgb[1];
+              b = kp.secondaryRgb[2];
+            } else if (isVoxelKingdomCloth(id)) {
+              r = kp.primaryRgb[0];
+              g = kp.primaryRgb[1];
+              b = kp.primaryRgb[2];
+            }
+          }
+
+          const j = (hash3D(x + hashBaseX, y, z + hashBaseZ, seed) - 0.5) * 2 * jitter;
+          const sr = r + j < 0 ? 0 : r + j > 1 ? 1 : r + j;
+          const sg = g + j < 0 ? 0 : g + j > 1 ? 1 : g + j;
+          const sb = b + j < 0 ? 0 : b + j > 1 ? 1 : b + j;
+
           const stream = isEm ? this.emissive : this.opaque;
 
           for (let f = 0; f < 6; f++) {
             const face = FACES[f];
-            const nx = x + face.dir[0];
-            const ny = y + face.dir[1];
-            const nz = z + face.dir[2];
+            const dirX = face.dir[0];
+            const dirY = face.dir[1];
+            const dirZ = face.dir[2];
 
-            if (cullBottomAtZero && y === 0 && face.dir[1] === -1) continue;
-            if (isOpaqueLocal(nx, ny, nz)) continue;
+            if (cullBottomAtZero && y === 0 && dirY === -1) continue;
+            if (isOpaqueLocal(x + dirX, y + dirY, z + dirZ)) continue;
 
-            const baseVert = stream.pos.length / 3;
-            const [rnx, rnz] = mapNormal(face.dir[0], face.dir[2]);
-            const rny = face.dir[1];
+            stream.ensureCapacity(4, 6);
+            const baseVert = stream.vertCount;
+            const pos = stream.pos;
+            const norm = stream.norm;
+            const col = stream.col;
 
-            const aoVals: [number, number, number, number] = [1, 1, 1, 1];
+            let rnx: number;
+            let rnz: number;
+            if (rot === 0) {
+              rnx = dirX;
+              rnz = dirZ;
+            } else if (rot === 1) {
+              rnx = -dirZ;
+              rnz = dirX;
+            } else if (rot === 2) {
+              rnx = -dirX;
+              rnz = -dirZ;
+            } else {
+              rnx = dirZ;
+              rnz = -dirX;
+            }
+
+            let ao0 = 1.0;
+            let ao1 = 1.0;
+            let ao2 = 1.0;
+            let ao3 = 1.0;
+
             for (let c = 0; c < 4; c++) {
               const corner = face.corners[c];
-              const [rx, rz] = mapCorner(x + corner[0], z + corner[2]);
-              const wy = baseY + (y + corner[1]) * vs;
-              stream.pos.push(offX + rx * vs, wy, offZ + rz * vs);
-              stream.norm.push(rnx, rny, rnz);
+              const cx0 = x + corner[0];
+              const cz0 = z + corner[2];
+              let rx: number;
+              let rz: number;
+              if (rot === 0) {
+                rx = cx0;
+                rz = cz0;
+              } else if (rot === 1) {
+                rx = sz - cz0;
+                rz = cx0;
+              } else if (rot === 2) {
+                rx = sx - cx0;
+                rz = sz - cz0;
+              } else {
+                rx = cz0;
+                rz = sx - cx0;
+              }
 
               let ao = 1.0;
               if (!isEm) {
-                const [t1, t2] = face.aoTangents[c];
+                const t1 = face.aoTangents[c][0];
+                const t2 = face.aoTangents[c][1];
                 const s1 = isOpaqueLocal(x + t1[0], y + t1[1], z + t1[2]) ? 1 : 0;
                 const s2 = isOpaqueLocal(x + t2[0], y + t2[1], z + t2[2]) ? 1 : 0;
-                const cDiag =
+                const occ =
                   s1 && s2
-                    ? 1
-                    : isOpaqueLocal(
-                          x + t1[0] + t2[0] - face.dir[0],
-                          y + t1[1] + t2[1] - face.dir[1],
-                          z + t1[2] + t2[2] - face.dir[2]
-                        )
-                      ? 1
-                      : 0;
-                const occ = s1 && s2 ? 3 : s1 + s2 + cDiag;
+                    ? 3
+                    : s1 +
+                      s2 +
+                      (isOpaqueLocal(
+                        x + t1[0] + t2[0] - dirX,
+                        y + t1[1] + t2[1] - dirY,
+                        z + t1[2] + t2[2] - dirZ
+                      )
+                        ? 1
+                        : 0);
                 ao = AO_CURVE[occ];
               }
-              aoVals[c] = ao;
+              if (c === 0) ao0 = ao;
+              else if (c === 1) ao1 = ao;
+              else if (c === 2) ao2 = ao;
+              else ao3 = ao;
 
               const lit = isEm ? 1.0 : face.shade * ao;
-              stream.col.push(
-                srgbToLinear(sr * lit),
-                srgbToLinear(sg * lit),
-                srgbToLinear(sb * lit)
-              );
+              const o = (baseVert + c) * 3;
+              pos[o] = baseX + rx * vs;
+              pos[o + 1] = baseY + (y + corner[1]) * vs;
+              pos[o + 2] = baseZ + rz * vs;
+              norm[o] = rnx;
+              norm[o + 1] = dirY;
+              norm[o + 2] = rnz;
+              col[o] = srgbToLinear(sr * lit);
+              col[o + 1] = srgbToLinear(sg * lit);
+              col[o + 2] = srgbToLinear(sb * lit);
             }
+            stream.vertCount = baseVert + 4;
 
             // Preserve outward CCW winding for rotated quads (rot90 is an even determinant rotation!)
-            if (aoVals[0] + aoVals[2] > aoVals[1] + aoVals[3]) {
-              stream.idx.push(
-                baseVert,
-                baseVert + 1,
-                baseVert + 2,
-                baseVert,
-                baseVert + 2,
-                baseVert + 3
-              );
+            if (ao0 + ao2 > ao1 + ao3) {
+              stream.pushQuadIndices(baseVert, baseVert + 1, baseVert + 2, baseVert + 3);
             } else {
-              stream.idx.push(
-                baseVert + 1,
-                baseVert + 2,
-                baseVert + 3,
-                baseVert + 1,
-                baseVert + 3,
-                baseVert
-              );
+              stream.pushQuadIndices(baseVert + 1, baseVert + 2, baseVert + 3, baseVert);
             }
           }
         }
       }
     }
-
-    // Keep helper referenced cleanly without lint warnings
-    void mapCoord;
   }
 
   public build(): {
@@ -526,8 +508,8 @@ export class VoxelMeshAccumulator {
     emissiveGeometry: THREE.BufferGeometry | null;
   } {
     return {
-      opaqueGeometry: streamToGeometry(this.opaque),
-      emissiveGeometry: streamToGeometry(this.emissive),
+      opaqueGeometry: this.opaque.toBufferGeometry(true),
+      emissiveGeometry: this.emissive.toBufferGeometry(true),
     };
   }
 }

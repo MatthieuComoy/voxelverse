@@ -9,6 +9,7 @@ import {
   VoxelId,
   WindmillBlueprint,
 } from '../types';
+import { stampBiomePoiIntoChunk } from './biomePoiStamper';
 import { sampleFlagVoxel } from './kingdoms';
 import { hash2D, hash3D } from './noise';
 
@@ -28,7 +29,8 @@ export function stampLandmarkIntoChunk(
   chunkBaseZ: number,
   seed: number,
   place: PlaceVoxelFn,
-  sampleHeight: SampleHeightFn
+  sampleHeight: SampleHeightFn,
+  getExisting?: (wx: number, y: number, wz: number) => VoxelId
 ): void {
   const kTint = kingdom.paletteIdx + 1;
 
@@ -40,11 +42,27 @@ export function stampLandmarkIntoChunk(
     return;
   }
   if (lm.kind === 'ruins') {
-    stampRuins(lm, chunkBaseX, chunkBaseZ, seed, place, sampleHeight);
+    stampRuins(lm, chunkBaseX, chunkBaseZ, seed, place);
+    return;
+  }
+  if (lm.kind === 'biome_poi') {
+    stampBiomePoiIntoChunk(lm, kingdom, chunkBaseX, chunkBaseZ, seed, place, getExisting);
+    return;
+  }
+  if (
+    lm.kind === 'lighthouse' ||
+    lm.kind === 'observatory' ||
+    lm.kind === 'shrine' ||
+    lm.kind === 'stone_circle'
+  ) {
+    stampDiscoveryFoundationPad(lm, kingdom, chunkBaseX, chunkBaseZ, seed, place);
+    for (const fp of lm.flagPoles) {
+      stampFlagPole(fp, kingdom, chunkBaseX, chunkBaseZ, place);
+    }
     return;
   }
 
-  // 1. Ground paving (Village plaza & paths, City boulevards & curtain wall, or Farm courtyard)
+  // 1. Ground paving (Village plaza & paths, City boulevards & wall footing, or Farm courtyard)
   if (lm.kind === 'village') {
     stampVillageGroundAndPlaza(lm, kingdom, chunkBaseX, chunkBaseZ, seed, place, sampleHeight);
   } else if (lm.kind === 'city') {
@@ -68,7 +86,7 @@ export function stampLandmarkIntoChunk(
     stampBuildingFoundationPad(b, chunkBaseX, chunkBaseZ, place);
   }
 
-  // 5. Windmill tower (on countryside farms)
+  // 5. Windmill 1.0m stone foundation pad (tower itself rendered at 0.5m in DetailedSettlementSystem!)
   if (lm.windmill) {
     stampWindmillTower(lm.windmill, kingdom, chunkBaseX, chunkBaseZ, place);
   }
@@ -76,26 +94,6 @@ export function stampLandmarkIntoChunk(
   // 6. Tall fluttering 3D Voxel Kingdom Flagpoles!
   for (const fp of lm.flagPoles) {
     stampFlagPole(fp, kingdom, chunkBaseX, chunkBaseZ, place);
-  }
-
-  // 7. Street Lampposts — placed exclusively inside cities (never on countryside roads, villages, or farms)
-  if (lm.kind === 'city') {
-    for (const l of lm.lanterns) {
-      if (
-        l.x < chunkBaseX - 1 ||
-        l.x > chunkBaseX + CHUNK_SIZE + 1 ||
-        l.z < chunkBaseZ - 1 ||
-        l.z > chunkBaseZ + CHUNK_SIZE + 1
-      ) {
-        continue;
-      }
-      const baseH = lm.baseY;
-      if (baseH <= SEA_LEVEL) continue;
-      place(l.x, baseH + 1, l.z, kingdom.theme.trimWood);
-      place(l.x, baseH + 2, l.z, kingdom.theme.trimWood);
-      place(l.x, baseH + 3, l.z, kingdom.theme.trimWood);
-      place(l.x, baseH + 4, l.z, VoxelId.LANTERN);
-    }
   }
 }
 
@@ -158,8 +156,10 @@ function stampFlagPole(
 }
 
 /**
- * Stamps a weathered timber coastal harbor pier extending out over shallow sea/bay water
- * with pilings driven into the seabed, fish crates, mooring bollards, and harbor lanterns!
+ * Stamps a weathered timber coastal harbor pier extending out over shallow sea/bay water,
+ * or — when `pier.isGrandQuay` is true — a grand stone-and-timber port city quay with
+ * waterfront embankment promenade, heavy masonry pilings, wooden cargo crane, mooring
+ * bollards, stacked maritime cargo, and a seaward harbor beacon lantern!
  */
 function stampHarborPier(
   pier: HarborPierBlueprint,
@@ -169,12 +169,14 @@ function stampHarborPier(
   place: PlaceVoxelFn,
   sampleHeight: SampleHeightFn
 ): void {
+  const isGrand = Boolean(pier.isGrandQuay);
+  const pad = isGrand ? pier.width + 18 : pier.width + 2;
   const endX = pier.startX + pier.dirX * pier.length;
   const endZ = pier.startZ + pier.dirZ * pier.length;
-  const minX = Math.min(pier.startX, endX) - pier.width - 2;
-  const maxX = Math.max(pier.startX, endX) + pier.width + 2;
-  const minZ = Math.min(pier.startZ, endZ) - pier.width - 2;
-  const maxZ = Math.max(pier.startZ, endZ) + pier.width + 2;
+  const minX = Math.min(pier.startX, endX) - pad;
+  const maxX = Math.max(pier.startX, endX) + pad;
+  const minZ = Math.min(pier.startZ, endZ) - pad;
+  const maxZ = Math.max(pier.startZ, endZ) + pad;
 
   if (
     maxX < chunkBaseX ||
@@ -189,6 +191,127 @@ function stampHarborPier(
   const perpZ = pier.dirX;
   const halfW = Math.floor(pier.width / 2);
   const deckY = pier.baseY;
+
+  if (isGrand) {
+    // 1. Stone Waterfront Embankment Promenade connecting the Grand Quay across the harbor front
+    const apronHalfSpan = halfW + 14;
+    for (let step = -2; step <= 6; step++) {
+      for (let lat = -apronHalfSpan; lat <= apronHalfSpan; lat++) {
+        const wx = pier.startX + pier.dirX * step + perpX * lat;
+        const wz = pier.startZ + pier.dirZ * step + perpZ * lat;
+        for (let cy = deckY + 1; cy <= deckY + 6; cy++) {
+          place(wx, cy, wz, VoxelId.AIR);
+        }
+        const isEdge = step === 6 || Math.abs(lat) === apronHalfSpan;
+        place(wx, deckY, wz, isEdge ? VoxelId.STONE_BRICK : VoxelId.COBBLE);
+        const bedY = Math.min(deckY - 1, sampleHeight(wx, wz));
+        for (let py = Math.max(8, bedY - 1); py < deckY; py++) {
+          place(wx, py, wz, py === deckY - 1 ? VoxelId.STONE_BRICK : VoxelId.STONE);
+        }
+        // Waterfront harbor bollards along the sea-wall promenade
+        if (step === 6 && Math.abs(lat) > halfW + 1 && Math.abs(lat) % 5 === 0) {
+          place(wx, deckY + 1, wz, VoxelId.TIMBER_DARK);
+        }
+      }
+    }
+
+    // 2. Grand Stone-and-Timber Main Ship Quay extending into deep sea
+    for (let step = 0; step <= pier.length; step++) {
+      for (let lat = -halfW; lat <= halfW; lat++) {
+        const wx = pier.startX + pier.dirX * step + perpX * lat;
+        const wz = pier.startZ + pier.dirZ * step + perpZ * lat;
+        const isEdge = Math.abs(lat) === halfW;
+        const isTip = step === pier.length;
+
+        for (let cy = deckY + 1; cy <= deckY + 8; cy++) {
+          place(wx, cy, wz, VoxelId.AIR);
+        }
+
+        // Handsome stone-brick coping along edges & tip, heavy plank roadway down the center
+        const deckVoxel =
+          isEdge || isTip
+            ? step % 5 === 0
+              ? VoxelId.TIMBER_DARK
+              : VoxelId.STONE_BRICK
+            : Math.abs(lat) <= 1
+              ? VoxelId.COBBLE
+              : VoxelId.PIER_WOOD;
+        place(wx, deckY, wz, deckVoxel);
+
+        // Deep stone-brick foundation piers every 5m & heavy timber under-beams
+        if (isEdge && (step % 5 === 0 || isTip)) {
+          const bedY = Math.min(deckY - 1, sampleHeight(wx, wz));
+          for (let py = Math.max(5, bedY - 1); py < deckY; py++) {
+            place(wx, py, wz, VoxelId.STONE_BRICK);
+          }
+          // Mooring bollards on both quay edges (clear boarding gap around ship gangplank mid-outer quay)
+          if (step > 4 && step < pier.length - 1) {
+            place(wx, deckY + 1, wz, VoxelId.TIMBER_DARK);
+          }
+        } else if (step % 5 === 0) {
+          // Cross timber substructure beam beneath the wide quay
+          place(wx, deckY - 1, wz, VoxelId.TIMBER_DARK);
+        }
+
+        // Stacked maritime trade cargo on the inner (-halfW + 1) cargo strip, keeping center & +halfW boarding side wide open!
+        if (lat === -halfW + 1 && step >= 9 && step <= pier.length - 8) {
+          if (step % 7 === 2) {
+            place(wx, deckY + 1, wz, VoxelId.FISH_CRATE);
+            place(wx, deckY + 2, wz, VoxelId.FISH_CRATE);
+          } else if (step % 7 === 3) {
+            place(wx, deckY + 1, wz, VoxelId.LOG_STACK);
+          }
+        }
+
+        // Harbor lamp standards along the inner quay edge
+        if (lat === -halfW + 1 && (step === 8 || step === Math.floor(pier.length * 0.55))) {
+          place(wx, deckY + 1, wz, VoxelId.STONE_BRICK);
+          place(wx, deckY + 2, wz, VoxelId.TIMBER_DARK);
+          place(wx, deckY + 3, wz, VoxelId.TIMBER_DARK);
+          place(wx, deckY + 4, wz, VoxelId.LANTERN);
+        }
+      }
+    }
+
+    // 3. Wooden Wharf Cargo Crane on the inner edge of the Grand Quay
+    const craneStep = Math.floor(pier.length * 0.42);
+    const craneLat = -halfW + 1;
+    const craneX = pier.startX + pier.dirX * craneStep + perpX * craneLat;
+    const craneZ = pier.startZ + pier.dirZ * craneStep + perpZ * craneLat;
+    place(craneX, deckY + 1, craneZ, VoxelId.STONE_BRICK);
+    for (let cy = 2; cy <= 6; cy++) {
+      place(craneX, deckY + cy, craneZ, VoxelId.TIMBER_DARK);
+    }
+    // Crane jib extending out over the inner cargo basin
+    for (let j = 1; j <= 3; j++) {
+      const jx = craneX - perpX * j;
+      const jz = craneZ - perpZ * j;
+      place(jx, deckY + 5 + Math.min(1, j - 1), jz, VoxelId.WOOD_OAK);
+    }
+    // Hanging rope & cargo crate beneath crane tip
+    const hangX = craneX - perpX * 3;
+    const hangZ = craneZ - perpZ * 3;
+    place(hangX, deckY + 5, hangZ, VoxelId.FENCE_WOOD);
+    place(hangX, deckY + 4, hangZ, VoxelId.FENCE_WOOD);
+    place(hangX, deckY + 3, hangZ, VoxelId.FISH_CRATE);
+
+    // 4. Seaward Harbor Beacon Pillar at the tip of the Grand Quay (guiding tall ships home at night!)
+    const beaconX = pier.startX + pier.dirX * (pier.length - 2) - perpX * (halfW - 1);
+    const beaconZ = pier.startZ + pier.dirZ * (pier.length - 2) - perpZ * (halfW - 1);
+    place(beaconX, deckY + 1, beaconZ, VoxelId.STONE_BRICK);
+    place(beaconX, deckY + 2, beaconZ, VoxelId.STONE_BRICK);
+    place(beaconX, deckY + 3, beaconZ, VoxelId.TIMBER_DARK);
+    place(beaconX, deckY + 4, beaconZ, VoxelId.TIMBER_DARK);
+    place(beaconX, deckY + 5, beaconZ, VoxelId.LANTERN);
+    place(beaconX, deckY + 6, beaconZ, VoxelId.LANTERN);
+    place(beaconX, deckY + 7, beaconZ, VoxelId.BANNER_GOLD);
+    // Kingdom heraldic banner beside the harbor entrance
+    const bannerX = pier.startX + pier.dirX * (pier.length - 2) + perpX * (halfW - 1);
+    const bannerZ = pier.startZ + pier.dirZ * (pier.length - 2) + perpZ * (halfW - 1);
+    place(bannerX, deckY + 1, bannerZ, VoxelId.STONE_BRICK);
+    place(bannerX, deckY + 2, bannerZ, VoxelId.BANNER_PRIMARY, kTint);
+    return;
+  }
 
   for (let step = 0; step <= pier.length; step++) {
     for (let lat = -halfW; lat <= halfW; lat++) {
@@ -235,6 +358,22 @@ function stampVillageGroundAndPlaza(
   sampleHeight: SampleHeightFn
 ): void {
   const y0 = v.baseY;
+  const plazaR = v.plazaRadius ?? 9.5;
+  const streets = v.streets ?? [];
+  const archStyle = v.archStyle ?? 'medieval';
+  const plazaPrimary =
+    archStyle === 'arabic'
+      ? VoxelId.SANDSTONE_BRICK
+      : archStyle === 'asian_hindu'
+        ? VoxelId.RED_SANDSTONE
+        : VoxelId.COBBLE;
+  const plazaAccent =
+    archStyle === 'arabic'
+      ? VoxelId.PLASTER
+      : archStyle === 'asian_hindu'
+        ? VoxelId.SANDSTONE_BRICK
+        : kingdom.theme.masonry;
+  const laneSecondary = archStyle === 'arabic' ? VoxelId.SAND : VoxelId.PATH_GRAVEL;
 
   for (let lz = 0; lz < CHUNK_SIZE; lz++) {
     for (let lx = 0; lx < CHUNK_SIZE; lx++) {
@@ -242,49 +381,75 @@ function stampVillageGroundAndPlaza(
       const wz = chunkBaseZ + lz;
       const dist = Math.hypot(wx - v.centerX, wz - v.centerZ);
 
-      if (dist <= 8.2) {
-        const isRim = dist > 6.6;
+      if (dist <= plazaR) {
+        const isRim = dist > plazaR - 1.7;
         const surface = isRim
-          ? hash2D(wx, wz, seed + 31) > 0.45
-            ? VoxelId.COBBLE
-            : VoxelId.PATH_GRAVEL
-          : VoxelId.COBBLE;
+          ? hash2D(wx, wz, seed + 31) > 0.42
+            ? plazaPrimary
+            : laneSecondary
+          : (wx + wz) % 3 === 0 && hash2D(wx, wz, seed + 17) > 0.65
+            ? plazaAccent
+            : plazaPrimary;
         place(wx, y0, wz, surface);
-        for (let cy = y0 + 1; cy <= y0 + 6; cy++) {
+        for (let cy = y0 + 1; cy <= y0 + 7; cy++) {
           place(wx, cy, wz, VoxelId.AIR);
         }
       } else if (dist <= v.radius - 1) {
-        let onPath = false;
-        for (const wp of v.waypoints) {
-          if (pointToSegmentDist(wx, wz, v.centerX, v.centerZ, wp[0], wp[1]) < 1.85) {
-            onPath = true;
-            break;
+        let onMainLane = false;
+        let onSecondaryPath = false;
+        if (streets.length > 0) {
+          for (let i = 0; i < streets.length; i++) {
+            const st = streets[i];
+            const d = pointToSegmentDist(wx, wz, st.ax, st.az, st.bx, st.bz);
+            if (d <= st.halfWidth) {
+              if (st.tier === 'main') {
+                onMainLane = true;
+                break;
+              }
+              onSecondaryPath = true;
+            }
+          }
+        } else {
+          for (const wp of v.waypoints) {
+            if (pointToSegmentDist(wx, wz, v.centerX, v.centerZ, wp[0], wp[1]) < 1.85) {
+              onSecondaryPath = true;
+              break;
+            }
           }
         }
-        if (onPath) {
+
+        if (onMainLane || onSecondaryPath) {
           const h = sampleHeight(wx, wz);
           if (h > SEA_LEVEL) {
-            place(
-              wx,
-              h,
-              wz,
-              hash2D(wx, wz, seed + 71) > 0.35 ? VoxelId.PATH_GRAVEL : VoxelId.COBBLE
-            );
+            const mat = onMainLane
+              ? hash2D(wx, wz, seed + 71) > 0.45
+                ? plazaPrimary
+                : laneSecondary
+              : hash2D(wx, wz, seed + 79) > 0.28
+                ? laneSecondary
+                : plazaPrimary;
+            place(wx, h, wz, mat);
+            for (let cy = h + 1; cy <= h + 5; cy++) {
+              place(wx, cy, wz, VoxelId.AIR);
+            }
           }
         }
       }
     }
   }
 
-  // Central village square stone well is now rendered at 0.25m (4x) micro-voxel resolution
-  // by DetailedSettlementSystem alongside wooden plaza benches!
+  // Central village square stone well & street props are rendered at 0.25m (4x) micro-voxel resolution
+  // by DetailedSettlementSystem!
 
-  // Cozy crackling plaza campfire pit
-  place(v.centerX + 4, y0 + 1, v.centerZ - 3, VoxelId.CAMPFIRE_EMBER);
-  place(v.centerX + 5, y0 + 1, v.centerZ - 3, VoxelId.COBBLE);
-  place(v.centerX + 3, y0 + 1, v.centerZ - 3, VoxelId.COBBLE);
-  place(v.centerX + 4, y0 + 1, v.centerZ - 2, VoxelId.COBBLE);
-  place(v.centerX + 4, y0 + 1, v.centerZ - 4, VoxelId.COBBLE);
+  // Cozy crackling plaza campfire pit at a verified unobstructed spot
+  if (v.campfirePos) {
+    const [fx, fz] = v.campfirePos;
+    place(fx, y0 + 1, fz, VoxelId.CAMPFIRE_EMBER);
+    place(fx + 1, y0 + 1, fz, VoxelId.COBBLE);
+    place(fx - 1, y0 + 1, fz, VoxelId.COBBLE);
+    place(fx, y0 + 1, fz + 1, VoxelId.COBBLE);
+    place(fx, y0 + 1, fz - 1, VoxelId.COBBLE);
+  }
 }
 
 function stampCityWallsAndBoulevards(
@@ -296,11 +461,38 @@ function stampCityWallsAndBoulevards(
   place: PlaceVoxelFn
 ): void {
   const y0 = c.baseY;
-  const wallHalf = 29;
-  const masonry = kingdom.theme.masonry;
-  const roof = kingdom.theme.primaryRoof;
-  const kTint = kingdom.paletteIdx + 1;
+  const wallHalf = c.cityWallHalf ?? 44;
+  const plazaR = c.plazaRadius ?? 11.0;
+  const ringOffset = c.cityRingOffset ?? (c.tier === 'capital' ? 31 : 26);
+  const mainHalfW = c.tier === 'capital' ? 4.0 : 3.5;
+  const archStyle = c.archStyle ?? 'medieval';
+  const masonry =
+    archStyle === 'arabic'
+      ? VoxelId.SANDSTONE_BRICK
+      : archStyle === 'asian_hindu'
+        ? VoxelId.RED_SANDSTONE
+        : kingdom.theme.masonry;
+  const cobbleMat =
+    archStyle === 'arabic'
+      ? VoxelId.SANDSTONE_BRICK
+      : archStyle === 'asian_hindu'
+        ? VoxelId.SANDSTONE_BRICK
+        : VoxelId.COBBLE;
+  const yardMat =
+    archStyle === 'arabic'
+      ? VoxelId.SAND
+      : archStyle === 'asian_hindu'
+        ? VoxelId.JUNGLE_GRASS
+        : archStyle === 'sami'
+          ? VoxelId.TUNDRA_MOSS
+          : VoxelId.GRASS;
+  const gravelMat = archStyle === 'arabic' ? VoxelId.SAND : VoxelId.PATH_GRAVEL;
+  const streets = c.streets ?? [];
 
+  // Stamp flat 1.0m city main boulevards, secondary cobblestone ring streets, pocket squares,
+  // and stone curtain-wall footings.
+  // The 0.5m curtain walls, corner spire towers, arched gatehouses, grand fountain, and 0.25m street
+  // furniture/props are rendered in DetailedSettlementSystem!
   for (let lz = 0; lz < CHUNK_SIZE; lz++) {
     for (let lx = 0; lx < CHUNK_SIZE; lx++) {
       const wx = chunkBaseX + lx;
@@ -310,80 +502,86 @@ function stampCityWallsAndBoulevards(
       const adx = Math.abs(dx);
       const adz = Math.abs(dz);
 
-      if (adx <= wallHalf && adz <= wallHalf) {
-        const isBoulevard = adx <= 3 || adz <= 3 || Math.hypot(dx, dz) <= 8.5;
-        if (isBoulevard) {
-          place(
-            wx,
-            y0,
-            wz,
-            (wx + wz) % 2 === 0 && hash2D(wx, wz, seed) > 0.35 ? VoxelId.COBBLE : masonry
-          );
-          for (let cy = y0 + 1; cy <= y0 + 8; cy++) place(wx, cy, wz, VoxelId.AIR);
-        } else {
-          place(wx, y0, wz, hash2D(wx, wz, seed + 5) > 0.7 ? VoxelId.PATH_GRAVEL : VoxelId.GRASS);
-          for (let cy = y0 + 1; cy <= y0 + 6; cy++) place(wx, cy, wz, VoxelId.AIR);
-        }
-      }
+      if (adx <= wallHalf + 3 && adz <= wallHalf + 3) {
+        const isWallFootprint =
+          (adx >= wallHalf - 2 && adx <= wallHalf + 2 && adz <= wallHalf + 2) ||
+          (adz >= wallHalf - 2 && adz <= wallHalf + 2 && adx <= wallHalf + 2);
 
-      // Perimeter crenellated Kingdom curtain wall (with 4 wide arched gateways!)
-      const onWallX = adx === wallHalf && adz <= wallHalf;
-      const onWallZ = adz === wallHalf && adx <= wallHalf;
-      if (onWallX || onWallZ) {
-        const isGate = (onWallX && adz <= 3) || (onWallZ && adx <= 3);
-        const isCornerTower = adx >= wallHalf - 2 && adz >= wallHalf - 2;
+        if (isWallFootprint) {
+          for (let fy = y0 - 5; fy <= y0; fy++) {
+            place(wx, fy, wz, masonry);
+          }
+          for (let cy = y0 + 1; cy <= y0 + 15; cy++) place(wx, cy, wz, VoxelId.AIR);
+        } else if (adx <= wallHalf && adz <= wallHalf) {
+          const distCenter = Math.hypot(dx, dz);
+          const isCentralPlaza = distCenter <= plazaR;
+          let isMainStreet = adx <= mainHalfW || adz <= mainHalfW;
+          let isMainCurb = !isMainStreet && (adx <= mainHalfW + 1.0 || adz <= mainHalfW + 1.0);
+          let isSecondaryStreet = false;
 
-        for (let fy = y0 - 4; fy <= y0; fy++) {
-          place(wx, fy, wz, masonry);
-        }
+          if (!isMainStreet && streets.length > 0) {
+            for (let i = 0; i < streets.length; i++) {
+              const st = streets[i];
+              const d = pointToSegmentDist(wx, wz, st.ax, st.az, st.bx, st.bz);
+              if (st.tier === 'main' && d <= st.halfWidth) {
+                isMainStreet = true;
+                break;
+              }
+              if (st.tier === 'secondary' && d <= st.halfWidth) {
+                isSecondaryStreet = true;
+              }
+            }
+          }
 
-        if (isCornerTower) {
-          for (let wy = 1; wy <= 9; wy++) {
-            place(wx, y0 + wy, wz, wy === 9 ? roof : masonry);
-          }
-          if ((adx === wallHalf || adz === wallHalf) && (adx + adz) % 2 === 0) {
-            place(wx, y0 + 10, wz, masonry);
-          }
-        } else if (isGate) {
-          for (let wy = 1; wy <= 4; wy++) {
-            place(wx, y0 + wy, wz, VoxelId.AIR);
-          }
-          place(wx, y0 + 5, wz, masonry);
-          place(wx, y0 + 6, wz, masonry);
-          if (adx === 0 || adz === 0) {
-            place(wx, y0 + 6, wz, VoxelId.BANNER_PRIMARY, kTint);
-            place(wx, y0 + 5, wz, VoxelId.BANNER_SECONDARY, kTint);
-            place(wx, y0 + 4, wz, VoxelId.LANTERN);
-          }
-        } else {
-          for (let wy = 1; wy <= 5; wy++) {
-            place(wx, y0 + wy, wz, masonry);
-          }
-          if ((wx + wz) % 2 === 0) {
-            place(wx, y0 + 6, wz, masonry);
+          // Charming circular cobblestone pocket squares at the 4 Secondary Ring corners (±ringOffset, ±ringOffset)
+          const isPocketSquare =
+            Math.hypot(adx - ringOffset, adz - ringOffset) <= 4.3;
+
+          // Clear stone walkway just inside the curtain wall perimeter
+          const isRampartLane = adx >= wallHalf - 3.2 || adz >= wallHalf - 3.2;
+
+          if (isCentralPlaza) {
+            const isRim = distCenter > plazaR - 1.4;
+            const mat = isRim
+              ? cobbleMat
+              : (wx + wz) % 2 === 0
+                ? masonry
+                : cobbleMat;
+            place(wx, y0, wz, mat);
+            for (let cy = y0 + 1; cy <= y0 + 12; cy++) place(wx, cy, wz, VoxelId.AIR);
+          } else if (isMainStreet) {
+            // Wide royal stone boulevard with subtle central runner strip
+            const onCenterLine = adx <= 0.6 || adz <= 0.6;
+            const mat = onCenterLine
+              ? masonry
+              : (wx + wz) % 2 === 0 && hash2D(wx, wz, seed) > 0.32
+                ? cobbleMat
+                : masonry;
+            place(wx, y0, wz, mat);
+            for (let cy = y0 + 1; cy <= y0 + 12; cy++) place(wx, cy, wz, VoxelId.AIR);
+          } else if (isMainCurb) {
+            place(wx, y0, wz, cobbleMat);
+            for (let cy = y0 + 1; cy <= y0 + 10; cy++) place(wx, cy, wz, VoxelId.AIR);
+          } else if (isPocketSquare || isSecondaryStreet) {
+            // Secondary cobblestone streets & corner pocket squares
+            const mat =
+              hash2D(wx, wz, seed + 41) > 0.32
+                ? cobbleMat
+                : gravelMat;
+            place(wx, y0, wz, mat);
+            for (let cy = y0 + 1; cy <= y0 + 10; cy++) place(wx, cy, wz, VoxelId.AIR);
+          } else if (isRampartLane) {
+            place(wx, y0, wz, hash2D(wx, wz, seed + 19) > 0.4 ? gravelMat : cobbleMat);
+            for (let cy = y0 + 1; cy <= y0 + 10; cy++) place(wx, cy, wz, VoxelId.AIR);
+          } else {
+            // Breathable native city garden yards & courtyards between blocks
+            place(wx, y0, wz, hash2D(wx, wz, seed + 5) > 0.78 ? gravelMat : yardMat);
+            for (let cy = y0 + 1; cy <= y0 + 9; cy++) place(wx, cy, wz, VoxelId.AIR);
           }
         }
       }
     }
   }
-
-  // Grand Central City Fountain Plaza in Kingdom masonry
-  for (let dx = -3; dx <= 3; dx++) {
-    for (let dz = -3; dz <= 3; dz++) {
-      const adx = Math.abs(dx);
-      const adz = Math.abs(dz);
-      if (adx === 3 && adz === 3) continue;
-      if (adx === 3 || adz === 3) {
-        place(c.centerX + dx, y0 + 1, c.centerZ + dz, masonry);
-      } else {
-        place(c.centerX + dx, y0 + 1, c.centerZ + dz, VoxelId.WATER);
-      }
-    }
-  }
-  place(c.centerX, y0 + 1, c.centerZ, masonry);
-  place(c.centerX, y0 + 2, c.centerZ, masonry);
-  place(c.centerX, y0 + 3, c.centerZ, VoxelId.BANNER_PRIMARY, kTint);
-  place(c.centerX, y0 + 4, c.centerZ, VoxelId.LANTERN);
 }
 
 function stampFarmYard(
@@ -475,8 +673,11 @@ function stampBuildingFoundationPad(
     return;
   }
 
-  const clearTopY = b.baseY + (b.role === 'church' ? 28 : b.wallHeight + 8);
-  const padExtra = b.role === 'market_stall' || b.role === 'fish_stall' ? 0 : 1;
+  const clearTopY = b.baseY + (b.role === 'church' ? 48 : b.wallHeight + 16);
+  const padExtra =
+    b.role === 'market_stall' || b.role === 'fish_stall'
+      ? 0
+      : Math.max(1, (b.jettySteps ?? 0) + (b.hasSideLeanTo || b.hasTurret ? 1 : 0));
 
   for (let dx = -halfW - padExtra; dx <= halfW + padExtra; dx++) {
     for (let dz = -halfD - padExtra; dz <= halfD + padExtra; dz++) {
@@ -1041,26 +1242,23 @@ function stampWindmillTower(
     return;
   }
 
-  for (let y = -4; y <= wm.height; y++) {
-    const r = y < 4 ? 2 : y < wm.height - 2 ? 2 : 1;
-    for (let dx = -r; dx <= r; dx++) {
-      for (let dz = -r; dz <= r; dz++) {
-        if (Math.abs(dx) === 2 && Math.abs(dz) === 2 && y >= 4) continue;
-        const isWall = Math.abs(dx) === r || Math.abs(dz) === r || y <= 0 || y === wm.height;
-        if (!isWall) {
-          place(wm.x + dx, wm.baseY + y, wm.z + dz, y === 1 && dx === 0 && dz === 0 ? VoxelId.HAY : VoxelId.AIR);
-          continue;
-        }
-        let mat = kingdom.theme.wallPlaster;
-        if (y <= 2) mat = kingdom.theme.masonry;
-        else if (y === wm.height) mat = kingdom.theme.primaryRoof;
-        else if (y === 5 && (dx === 0 || dz === 0)) mat = VoxelId.WINDOW_LIT;
-        else if (Math.abs(dx) === r && Math.abs(dz) === r) mat = kingdom.theme.trimWood;
-        place(wm.x + dx, wm.baseY + y, wm.z + dz, mat);
+  // Flat 1.0m stone foundation pad & air clearance for the 0.5m octagonal windmill tower!
+  for (let dx = -3; dx <= 3; dx++) {
+    for (let dz = -3; dz <= 3; dz++) {
+      if (Math.abs(dx) === 3 && Math.abs(dz) === 3) continue;
+      for (let fy = -5; fy <= 0; fy++) {
+        place(
+          wm.x + dx,
+          wm.baseY + fy,
+          wm.z + dz,
+          fy === 0 && Math.abs(dx) <= 2 && Math.abs(dz) <= 2 ? kingdom.theme.masonry : VoxelId.COBBLE
+        );
+      }
+      for (let cy = 1; cy <= wm.height + 5; cy++) {
+        place(wm.x + dx, wm.baseY + cy, wm.z + dz, VoxelId.AIR);
       }
     }
   }
-  place(wm.x, wm.baseY + wm.height + 1, wm.z, kingdom.theme.primaryRoof);
 }
 
 function stampCastle(
@@ -1075,11 +1273,11 @@ function stampCastle(
   const cx = castle.centerX;
   const cz = castle.centerZ;
   const wallR = 16;
-  const keepR = 6;
   const masonry = kingdom.theme.masonry;
-  const roof = kingdom.theme.primaryRoof;
-  const kTint = kingdom.paletteIdx + 1;
 
+  // Stamp ONLY the flat 1.0m stone fortress terrace & cobblestone bailey courtyard,
+  // clearing trees/terrain above. All crenellated walls, corner spire turrets, arched gatehouse,
+  // 2-story Great Keep, stairs & royal furnishings are built at 0.5m/0.25m in DetailedSettlementSystem!
   for (let lz = 0; lz < CHUNK_SIZE; lz++) {
     for (let lx = 0; lx < CHUNK_SIZE; lx++) {
       const wx = chunkBaseX + lx;
@@ -1091,100 +1289,21 @@ function stampCastle(
 
       if (adx > wallR + 2 || adz > wallR + 2) continue;
 
-      if (adx <= wallR && adz <= wallR) {
-        for (let fy = y0 - 8; fy <= y0; fy++) {
-          place(
-            wx,
-            fy,
-            wz,
-            fy === y0 && hash2D(wx, wz, seed) > 0.35 ? VoxelId.COBBLE : masonry
-          );
-        }
-        for (let cy = y0 + 1; cy <= y0 + 16; cy++) place(wx, cy, wz, VoxelId.AIR);
+      for (let fy = y0 - 8; fy <= y0; fy++) {
+        place(
+          wx,
+          fy,
+          wz,
+          fy === y0 && adx < wallR && adz < wallR && hash2D(wx, wz, seed) > 0.35
+            ? VoxelId.COBBLE
+            : masonry
+        );
       }
-
-      // 4 Tall Corner Turrets with Kingdom roof spires & banners
-      const inTower = adx >= wallR - 2 && adx <= wallR + 1 && adz >= wallR - 2 && adz <= wallR + 1;
-      if (inTower) {
-        for (let fy = y0 - 8; fy <= y0; fy++) place(wx, fy, wz, masonry);
-        for (let wy = 1; wy <= 13; wy++) {
-          const isOuter = adx === wallR + 1 || adz === wallR + 1 || adx === wallR - 2 || adz === wallR - 2;
-          if (wy >= 11) {
-            place(wx, y0 + wy, wz, roof);
-          } else if (isOuter) {
-            const isSlit = wy === 7 && (adx === wallR || adz === wallR);
-            place(wx, y0 + wy, wz, isSlit ? VoxelId.WINDOW_LIT : masonry);
-          }
-        }
-        if (adx === wallR - 1 && adz === wallR - 1) {
-          place(wx, y0 + 14, wz, roof);
-          place(wx, y0 + 15, wz, VoxelId.BANNER_PRIMARY, kTint);
-          place(wx, y0 + 16, wz, VoxelId.BANNER_SECONDARY, kTint);
-        }
-        continue;
-      }
-
-      // Outer Crenellated Curtain Walls + Kingdom Gatehouse
-      const onWall = (adx === wallR && adz <= wallR) || (adz === wallR && adx <= wallR);
-      if (onWall) {
-        const isSouthGate = dz === wallR && adx <= 2;
-        if (isSouthGate) {
-          for (let wy = 5; wy <= 9; wy++) place(wx, y0 + wy, wz, masonry);
-          if (dx === 0) {
-            place(wx, y0 + 8, wz, VoxelId.BANNER_PRIMARY, kTint);
-            place(wx, y0 + 7, wz, VoxelId.BANNER_SECONDARY, kTint);
-            place(wx, y0 + 6, wz, VoxelId.BANNER_PRIMARY, kTint);
-            place(wx, y0 + 4, wz, VoxelId.LANTERN);
-          }
-        } else {
-          for (let wy = 1; wy <= 6; wy++) place(wx, y0 + wy, wz, masonry);
-          if ((wx + wz) % 2 === 0) place(wx, y0 + 7, wz, masonry);
-        }
-        continue;
-      }
-
-      // Central Great Keep with Kingdom Tapestries!
-      if (adx <= keepR && adz <= keepR) {
-        const isKeepWall = adx === keepR || adz === keepR;
-        const isKeepDoor = dz === keepR && adx <= 1;
-        if (isKeepWall) {
-          for (let wy = 1; wy <= 11; wy++) {
-            if (isKeepDoor && wy <= 3) continue;
-            const isWin = wy === 6 && (dx === 0 || dz === 0) && !isKeepDoor;
-            place(wx, y0 + wy, wz, isWin ? VoxelId.WINDOW_LIT : masonry);
-          }
-          if ((wx + wz) % 2 === 0) place(wx, y0 + 12, wz, masonry);
-        } else {
-          place(wx, y0 + 11, wz, roof);
-          if (adx <= 1 && dz >= -3 && dz <= keepR - 1) {
-            place(wx, y0 + 1, wz, VoxelId.CARPET_RED);
-          }
-          if (dz === -4 && adx <= 1) {
-            place(wx, y0 + 1, wz, masonry);
-            if (dx === 0) {
-              place(wx, y0 + 2, wz, VoxelId.BANNER_SECONDARY, kTint);
-              place(wx, y0 + 3, wz, VoxelId.BANNER_PRIMARY, kTint);
-            }
-          }
-          if (adx === 4 && Math.abs(dz) <= 2) {
-            place(wx, y0 + 1, wz, VoxelId.TABLE_WOOD);
-          }
-          if (dz === -5 && adx >= 2 && adx <= 4) {
-            place(wx, y0 + 1, wz, VoxelId.BOOKSHELF);
-            place(wx, y0 + 2, wz, VoxelId.BOOKSHELF);
-          }
-          if (dx === 0 && dz === 0) {
-            place(wx, y0 + 9, wz, VoxelId.LANTERN);
-          }
-        }
+      for (let cy = y0 + 1; cy <= y0 + 22; cy++) {
+        place(wx, cy, wz, VoxelId.AIR);
       }
     }
   }
-
-  place(cx - 5, y0 + 1, cz + 11, VoxelId.COBBLE);
-  place(cx - 5, y0 + 2, cz + 11, VoxelId.CAMPFIRE_EMBER);
-  place(cx + 5, y0 + 1, cz + 11, VoxelId.COBBLE);
-  place(cx + 5, y0 + 2, cz + 11, VoxelId.CAMPFIRE_EMBER);
 }
 
 function stampRuins(
@@ -1192,14 +1311,15 @@ function stampRuins(
   chunkBaseX: number,
   chunkBaseZ: number,
   seed: number,
-  place: PlaceVoxelFn,
-  sampleHeight: SampleHeightFn
+  place: PlaceVoxelFn
 ): void {
   const cx = ruins.centerX;
   const cz = ruins.centerZ;
   const y0 = ruins.baseY;
-  const half = 10;
+  const half = 11;
 
+  // Stamp weathered mossy flagstones at baseY & clear trees above;
+  // all fluted broken columns, collapsed stone arches, tower corner & crystal pedestal render at 0.5m/0.25m!
   for (let lz = 0; lz < CHUNK_SIZE; lz++) {
     for (let lx = 0; lx < CHUNK_SIZE; lx++) {
       const wx = chunkBaseX + lx;
@@ -1210,50 +1330,89 @@ function stampRuins(
       const adz = Math.abs(dz);
       if (adx > half + 1 || adz > half + 1) continue;
 
-      const colH = sampleHeight(wx, wz);
-
-      if (adx <= half && adz <= half && hash2D(wx, wz, seed + 17) > 0.34) {
-        place(wx, colH, wz, hash2D(wx, wz, seed + 41) > 0.45 ? VoxelId.MOSSY_BRICK : VoxelId.COBBLE);
-      }
-
-      const onRim = (adx === half && adz <= half) || (adz === half && adx <= half);
-      if (onRim) {
-        const isPillar = adx % 4 === 0 || adz % 4 === 0;
-        const decay = hash2D(wx * 3, wz * 3, seed + ruins.seedOffset);
-        const maxH = isPillar ? 3 + Math.floor(decay * 5) : Math.floor(decay * 4);
-        if (maxH > 0 && decay > 0.22) {
-          for (let wy = 1; wy <= maxH; wy++) {
-            const m = hash3D(wx, wy, wz, seed) > 0.45 ? VoxelId.MOSSY_BRICK : VoxelId.STONE_BRICK;
-            place(wx, colH + wy, wz, m);
-          }
-          if (maxH >= 5 && decay > 0.65) {
-            place(wx, colH + maxH + 1, wz, VoxelId.LEAVES_OAK);
-          }
+      const dist = Math.hypot(dx, dz);
+      if (dist <= half + 0.8) {
+        for (let fy = y0 - 5; fy <= y0; fy++) {
+          const surface =
+            fy === y0
+              ? hash2D(wx, wz, seed + 41) > 0.48
+                ? VoxelId.MOSSY_BRICK
+                : hash2D(wx, wz, seed + 17) > 0.35
+                  ? VoxelId.COBBLE
+                  : VoxelId.FOREST_MOSS
+              : VoxelId.STONE;
+          place(wx, fy, wz, surface);
         }
-      }
-
-      if (dx >= -half && dx <= -half + 4 && dz >= -half && dz <= -half + 4) {
-        const isTowerEdge = dx === -half || dx === -half + 4 || dz === -half || dz === -half + 4;
-        if (isTowerEdge) {
-          const h = 4 + Math.floor(hash2D(wx, wz, seed + 99) * 6);
-          for (let wy = 1; wy <= h; wy++) {
-            place(wx, y0 + wy, wz, (wx + wy + wz) % 3 === 0 ? VoxelId.MOSSY_BRICK : VoxelId.STONE_BRICK);
-          }
+        for (let cy = y0 + 1; cy <= y0 + 16; cy++) {
+          place(wx, cy, wz, VoxelId.AIR);
         }
       }
     }
   }
+}
 
-  const centerH = sampleHeight(cx, cz);
-  for (let dx = -1; dx <= 1; dx++) {
-    for (let dz = -1; dz <= 1; dz++) {
-      place(cx + dx, centerH, cz + dz, VoxelId.MOSSY_BRICK);
+function stampDiscoveryFoundationPad(
+  lm: LandmarkDescriptor,
+  kingdom: KingdomDescriptor,
+  chunkBaseX: number,
+  chunkBaseZ: number,
+  seed: number,
+  place: PlaceVoxelFn
+): void {
+  const cx = lm.centerX;
+  const cz = lm.centerZ;
+  const y0 = lm.baseY;
+  const padR =
+    lm.kind === 'stone_circle'
+      ? 12
+      : lm.kind === 'observatory'
+        ? 10
+        : lm.kind === 'shrine'
+          ? 9
+          : 8; // lighthouse
+
+  for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+    for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+      const wx = chunkBaseX + lx;
+      const wz = chunkBaseZ + lz;
+      const dx = wx - cx;
+      const dz = wz - cz;
+      const dist = Math.hypot(dx, dz);
+      if (dist > padR + 1.5) continue;
+
+      const isInner = dist <= padR;
+      if (!isInner) continue;
+
+      let topMat: VoxelId = VoxelId.COBBLE;
+      if (lm.kind === 'lighthouse') {
+        topMat = dist <= 5.5 ? kingdom.theme.masonry : VoxelId.COASTAL_ROCK;
+      } else if (lm.kind === 'observatory') {
+        topMat = dist <= 6.8 ? VoxelId.WHITE_MARBLE : VoxelId.STONE_BRICK;
+      } else if (lm.kind === 'shrine') {
+        topMat =
+          dist <= 4.2
+            ? VoxelId.MOSSY_BRICK
+            : hash2D(wx, wz, seed + 23) > 0.5
+              ? VoxelId.FOREST_MOSS
+              : VoxelId.MEADOW_GRASS;
+      } else {
+        // stone_circle
+        topMat =
+          dist <= 2.4
+            ? VoxelId.MOSSY_BRICK
+            : hash2D(wx, wz, seed + 61) > 0.65
+              ? VoxelId.PATH_GRAVEL
+              : VoxelId.MEADOW_GRASS;
+      }
+
+      for (let fy = y0 - 7; fy <= y0; fy++) {
+        place(wx, fy, wz, fy === y0 ? topMat : VoxelId.STONE);
+      }
+      for (let cy = y0 + 1; cy <= y0 + 24; cy++) {
+        place(wx, cy, wz, VoxelId.AIR);
+      }
     }
   }
-  place(cx, centerH + 1, cz, VoxelId.STONE_BRICK);
-  place(cx, centerH + 2, cz, VoxelId.CRYSTAL);
-  place(cx + 1, centerH + 1, cz, VoxelId.GLOW_MOSS);
-  place(cx - 1, centerH + 1, cz, VoxelId.GLOW_MOSS);
 }
 
 function pointToSegmentDist(
